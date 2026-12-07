@@ -19,6 +19,8 @@ import { ExpirationPlugin } from "workbox-expiration";
 
 import type { ManifestEntry } from "workbox-build";
 import type { StrategyHandler } from "workbox-strategies";
+import { installNostrPush, type ServiceWorkerScopeLike } from "@nostr-push/sw";
+import { notificationTexts } from "./lib/push/notificationTexts";
 
 // Give TypeScript the correct global.
 declare let self: ServiceWorkerGlobalScope;
@@ -64,6 +66,24 @@ self.addEventListener("install", handleInstallEvent);
 self.addEventListener("activate", handleActivateEvent);
 self.addEventListener("fetch", handleFetchEvent);
 self.addEventListener("message", handleMessageEvent);
+
+// nostr-push (NIP-WP): push / notificationclick / pushsubscriptionchange.
+// Every push shows a notification (iOS revokes subscriptions otherwise).
+// （`ServiceWorkerScopeLike` は DOM 型と互換でないためキャストする）
+installNostrPush(self as unknown as ServiceWorkerScopeLike, {
+  icon: "/pwa-192x192.png",
+  badge: "/pwa-64x64.png",
+  texts: notificationTexts(self.navigator.language),
+  onError: (stage) => console.warn("[SW] nostr-push", stage),
+});
+
+// Gateway calls (NIP-98 / bearer) and gateway metadata are never cached.
+registerRoute(
+  ({ request, url }) =>
+    request.headers.has("Authorization") ||
+    url.pathname === "/.well-known/nostr-push.json",
+  new NetworkOnly(),
+);
 
 //リソースの取得方法を定義し、ネットワーク優先の戦略（NetworkFirst）を使用しています。
 registerRoute(({ url }) => manifestURLs.includes(url.href), buildStrategy());
