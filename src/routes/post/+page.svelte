@@ -103,11 +103,11 @@
       console.log("serviceWorker");
       // メッセージを受け取るリスナーを設定
       navigator.serviceWorker.addEventListener("message", async (event) => {
-        console.log("message", event);
         const data = event.data;
         if (!data) return;
         // プッシュ通知（nostr-push）のメッセージは共有データではない
         if (isNostrPushMessage(data)) return;
+        console.log("message", event);
         sharedContent = [data.title, data.text, data.url]
           .filter((data) => data !== undefined)
           .filter(Boolean)
