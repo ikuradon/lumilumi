@@ -20,6 +20,7 @@
   import { waitNostr } from "nip07-awaiter";
   import { STORAGE_KEYS } from "#lib/func/localStorageKeys.ts";
   import { filesUpload } from "#lib/func/upload.ts";
+  import { isNostrPushMessage } from "#lib/push/messages.ts";
 
   let tags: string[][] = [];
   let signPubkey: string | undefined = $state();
@@ -105,6 +106,8 @@
         console.log("message", event);
         const data = event.data;
         if (!data) return;
+        // プッシュ通知（nostr-push）のメッセージは共有データではない
+        if (isNostrPushMessage(data)) return;
         sharedContent = [data.title, data.text, data.url]
           .filter((data) => data !== undefined)
           .filter(Boolean)

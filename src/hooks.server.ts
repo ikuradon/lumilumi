@@ -1,6 +1,7 @@
 import type { Handle } from "@sveltejs/kit/hooks";
 import { setLocale, locale, waitLocale } from "@konemono/svelte5-i18n";
 import { get } from "svelte/store";
+import { dev } from "$app/env";
 
 const allowedOrigins = ["https://lumilumi.vercel.app", "https://lumilumi.app"];
 
@@ -54,7 +55,8 @@ const SECURITY_HEADERS: Record<string, string> = {
     "style-src 'self' 'unsafe-inline'",
     "img-src 'self' data: https:",
     "media-src 'self' https: data: blob:",
-    "connect-src 'self' ws: wss: https: blob:",
+    // dev のみ: ローカルの nostr-push ゲートウェイ（http://localhost）へ接続できるようにする
+    `connect-src 'self' ws: wss: https: blob:${dev ? " http://localhost:* http://127.0.0.1:*" : ""}`,
     "font-src 'self' data: https:",
     "object-src 'none'",
     "base-uri 'self'",

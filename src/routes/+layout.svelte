@@ -76,6 +76,7 @@
 
   import LoginUserContacts from "#lib/components/renderSnippets/nostr/LoginUserContacts.svelte";
   import { saveLocalStorage } from "#lib/func/storage.ts";
+  import { isNostrPushMessage } from "#lib/push/messages.ts";
 
   // プロパティ定義
   let { data, children }: { 
@@ -153,6 +154,27 @@
       displayEvents.set([]);
     }
   });
+
+  // プッシュ通知（nostr-push）: 通知タップで起動した場合（#nostr-push-tap=<id>）
+  afterNavigate((navigation) => {
+    if (
+      navigation.type === "enter" &&
+      location.hash.includes("nostr-push-tap=")
+    ) {
+      import("#lib/push/browser.ts")
+        .then((m) => m.handlePushColdTap())
+        .catch((error) => console.warn("push: tap failed", error));
+    }
+  });
+
+  // プッシュ通知（nostr-push）: Service Worker からのメッセージ（起動中の通知タップ等）
+  const handleSwMessage = (event: MessageEvent) => {
+    if (isNostrPushMessage(event.data)) {
+      import("#lib/push/browser.ts")
+        .then((m) => m.handlePushMessage(event.data))
+        .catch((error) => console.warn("push: message failed", error));
+    }
+  };
 
   // 前回のpubkeyを記録（重複イベント防止用）
   let previousPubkey: string | undefined = $state(lumiSetting.value.pubkey);
@@ -232,6 +254,7 @@
   // マウント時の初期化処理
   onMount(() => {
     document.addEventListener("nlAuth", handleNlAuth);
+    navigator.serviceWorker?.addEventListener("message", handleSwMessage);
 
     // 非同期初期化処理
     (async () => {
@@ -288,6 +311,13 @@
           } catch (error) {
             console.log("Nostr Login initialization error:", error);
           }
+
+          // プッシュ通知の起動時処理（購読の更新・照合）。署名者が使える状態になってから実行
+          if (nostrLoginInitialized) {
+            import("#lib/push/browser.ts")
+              .then((m) => m.startPushUpkeep())
+              .catch((error) => console.warn("push: start-up failed", error));
+          }
         }
       }
     })();
@@ -295,6 +325,7 @@
     // クリーンアップ関数を返す
     return () => {
       document.removeEventListener("nlAuth", handleNlAuth);
+      navigator.serviceWorker?.removeEventListener("message", handleSwMessage);
     };
   });
 
