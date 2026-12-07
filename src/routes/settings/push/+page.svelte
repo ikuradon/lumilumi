@@ -16,6 +16,8 @@
   let s: PushState | undefined = $state.raw();
   let unsupported: "installRequired" | "unsupported" | undefined = $state();
   let gatewayInput = $state("");
+  /** The manager's start (gateway metadata load) has ended. */
+  let started = $state(false);
   /** The DM statements are shown: the consent token made when they were. */
   let dmConsent: DmConsent | undefined = $state.raw();
   let dmConsentOpen = $derived(!!dmConsent);
@@ -60,10 +62,20 @@
         return;
       }
       push = p;
+      // The same start the manager is running: ended once the gateway loaded or failed.
+      p.start()
+        .catch(() => {})
+        .finally(() => {
+          started = true;
+        });
+      let shownOrigin: string | undefined;
       off = p.subscribe((next) => {
-        if (next.gateway && !gatewayInput) {
-          gatewayInput = next.gateway.origin;
+        // The field follows the loaded gateway (normalised origin, or moved by another tab).
+        const origin = next.gateway?.origin;
+        if (origin && origin !== shownOrigin) {
+          gatewayInput = origin;
         }
+        shownOrigin = origin;
         s = next;
       });
     });
@@ -228,7 +240,7 @@
           </div>
           {#if locked}
             <p class="text-neutral-500 text-xs">{$_("push.gateway.locked")}</p>
-            {#if !gateway && !busy}
+            {#if started && !gateway && !busy}
               <p class="text-red-500 text-xs">{$_("push.gateway.unreachable")}</p>
             {/if}
           {/if}

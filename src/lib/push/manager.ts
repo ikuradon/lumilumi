@@ -129,7 +129,8 @@ export const syncPushAccount = (pubkey: string): void => {
   if (account !== undefined) {
     void pushManager().setAccount(account);
   } else {
-    // Settings still loading, or a sign-out whose (debounced) save has not landed yet.
+    // Settings still loading, or a sign-out whose (debounced) save has not landed yet:
+    // checked again every second until determined (one timer at a time).
     recheck = setTimeout(
       () => syncPushAccount(lumiSetting.value.pubkey),
       1_000,
