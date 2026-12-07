@@ -286,6 +286,22 @@ describe("create follow-ups that fail after the gateway accepted (incomplete)", 
     );
   });
 
+  it("pending categories survive a re-create that answers with the same subscription", async () => {
+    lostCreate(["dm", "mention"]);
+    c.gw.override("PATCH", { status: 503 });
+    const { prefs: p } = await enable(["reply"]);
+    // The token is refused at renew: Repair re-creates, the gateway answers with the same id.
+    c.gw.subs.get(p.sub!)!.token = "revoked";
+    c.now += 2 * DAY;
+    expect((await upkeep()).outcome).toBe("needs-attention");
+    expect(await repair()).toBe("created");
+    expect(prefs()).toMatchObject({ sub: p.sub, categories: ["reply"] });
+    expect(prefs().categoriesPending).toBeUndefined();
+    expect(c.gw.subs.get(p.sub!)!.settings.preferences.categories).toEqual([
+      "reply",
+    ]);
+  });
+
   it("a category edit replaces the pending categories", async () => {
     lostCreate(["dm", "mention"]);
     c.gw.override("PATCH", { status: 503 });
@@ -728,6 +744,53 @@ describe("start-up upkeep", () => {
       expect((await upkeep()).outcome).toBe("reconciled");
     });
   }
+
+  it("flagged endpoint, record without preferences (written before 92540c2): Repair applies the user's categories", async () => {
+    await enable(["reply"]);
+    await swCouldNotReplace();
+    for (const r of await current()) {
+      const { preferences: _old, ...rest } = r;
+      await c.store.putRecord(rest);
+    }
+    const other = c.gw.seed(c.signer.pubkey, c.pm.subscription!.endpoint, {
+      categories: ["dm", "mention"],
+    });
+    expect(await repair()).toBe("created");
+    expect(prefs()).toMatchObject({
+      sub: other.settings.id,
+      categories: ["reply"],
+    });
+    expect(
+      c.gw.subs.get(other.settings.id)!.settings.preferences.categories,
+    ).toEqual(["reply"]);
+  });
+
+  for (const status of [403, 429, 503]) {
+    it(`flagged endpoint: a re-create answered ${status} fails Repair and keeps the mark`, async () => {
+      await enable(["reply"]);
+      const sub = prefs().sub!;
+      await swCouldNotReplace();
+      c.gw.seed(c.signer.pubkey, c.pm.subscription!.endpoint);
+      expect((await upkeep()).outcome).toBe("needs-attention");
+      c.gw.override("POST /subscriptions", { status });
+      await expect(repair()).rejects.toMatchObject({ status });
+      expect(prefs()).toMatchObject({ sub, attention: "repair" });
+    });
+  }
+
+  it("flagged endpoint: a refused signature fails Repair and keeps the mark", async () => {
+    await enable(["reply"]);
+    await swCouldNotReplace();
+    c.gw.seed(c.signer.pubkey, c.pm.subscription!.endpoint);
+    expect((await upkeep()).outcome).toBe("needs-attention");
+    const sign = c.signer.signEvent;
+    c.signer.signEvent = async () => {
+      throw new Error("user rejected");
+    };
+    await expect(repair()).rejects.toThrow();
+    c.signer.signEvent = sign;
+    expect(prefs().attention).toBe("repair");
+  });
 
   it("flagged endpoint re-created but the category PATCH fails: adopted with the categories pending", async () => {
     await enable(["reply"]);

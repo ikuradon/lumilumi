@@ -349,7 +349,7 @@ const stillSubscribed = async (
  * Saves `settings` (the subscription the gateway now holds for `subscription`) in the
  * prefs. The user's categories win: when the gateway answered with another subscription
  * than `prefs.sub` (it already held the endpoint) they are PATCHed onto it rather than its
- * own adopted (DM included). Categories the gateway may not hold (`settingsIncomplete`, or
+ * own adopted (DM included); the same for categories still pending, whatever the id. Categories the gateway may not hold (`settingsIncomplete`, or
  * that PATCH failed) are saved marked `categoriesPending` for Repair. If a disable happened
  * meanwhile, the registration is deleted again and `cancelled` is thrown.
  */
@@ -373,7 +373,10 @@ const adoptSubscription = async (
   if (categories && categoryChange(settings, categories)) {
     if (settingsIncomplete) {
       pending = true;
-    } else if (prefs.sub && settings.id !== prefs.sub) {
+    } else if (
+      prefs.categoriesPending ||
+      (prefs.sub && settings.id !== prefs.sub)
+    ) {
       try {
         settings = await client.modify(settings.id, (cur) =>
           categoryChange(cur, categories),
@@ -853,12 +856,15 @@ const applyPendingCategories = async (
   ) {
     return;
   }
-  const settings = await signingClient(
-    env,
-    gateway,
-    account,
-    currentAccount,
-  ).modify(sub, (cur) => categoryChange(cur, categories));
+  const client = signingClient(env, gateway, account, currentAccount);
+  // Only what the gateway still advertises (it refuses unknown categories).
+  const wanted = advertisedOnly(
+    categories,
+    (await client.metadata()).preferences.categories,
+  );
+  const settings = await client.modify(sub, (cur) =>
+    categoryChange(cur, wanted),
+  );
   const { categoriesPending: _done, ...rest } = prefs;
   if (!commit(env, epochOf(prefs), adoptSettings(rest, settings))) {
     throw new PushFlowError("cancelled");
@@ -1026,6 +1032,11 @@ const upkeep = async (
       pm,
       canSign,
     );
+  }
+  if (canSign && failure.stage === "repair") {
+    // Repair's own re-create failed (refused signature, 403, 429, 5xx): show it and keep the
+    // Repair mark rather than reporting success.
+    throw e;
   }
   // Offline, 5xx, rate limits: try again on the next start.
   env.log?.("push: renew deferred", safeError(e));

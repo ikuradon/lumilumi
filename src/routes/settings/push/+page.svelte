@@ -141,8 +141,8 @@
       // (never a login prompt); otherwise the local copy is shown.
       if (await signerLiveFor(account)) {
         settings = await readPushSettings(e, account);
-        selected = [...settings.preferences.categories];
         reloadPrefs();
+        selected = shownCategories(settings);
       }
     });
   };
@@ -187,6 +187,12 @@
     });
   };
 
+  /** The boxes: the user's pending categories while they may not be on the gateway. */
+  const shownCategories = (s: Settings): string[] =>
+    prefs.categoriesPending && prefs.categories
+      ? [...prefs.categories]
+      : [...s.preferences.categories];
+
   const applyCategories = (next: string[]) => {
     if (!enabledHere) {
       selected = next;
@@ -230,7 +236,7 @@
       enabledMeta = prepared?.meta;
       prefs = result.prefs;
       settings = result.settings;
-      selected = [...result.settings.preferences.categories];
+      selected = shownCategories(result.settings);
       permission = Notification.permission;
     });
 
@@ -249,12 +255,19 @@
   const repair = () =>
     run(async () => {
       await signerLiveFor(account);
-      await repairPush(env as PushEnv, account, () => lumiSetting.value.pubkey);
-      reloadPrefs();
+      try {
+        await repairPush(
+          env as PushEnv,
+          account,
+          () => lumiSetting.value.pubkey,
+        );
+      } finally {
+        reloadPrefs(); // also after a failure: the notice follows the stored marks
+      }
       // Show what the gateway holds now (repair may have re-created the subscription).
       settings = await readPushSettings(env as PushEnv, account);
-      selected = [...settings.preferences.categories];
       reloadPrefs();
+      selected = shownCategories(settings);
     });
 
   const test = () =>
