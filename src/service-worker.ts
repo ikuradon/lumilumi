@@ -19,7 +19,7 @@ import { ExpirationPlugin } from "workbox-expiration";
 
 import type { ManifestEntry } from "workbox-build";
 import type { StrategyHandler } from "workbox-strategies";
-import { installNostrPush, type ServiceWorkerScopeLike } from "@nostr-push/sw";
+import { installNostrPush } from "@nostr-push/sw";
 import { notificationTexts } from "./lib/push/notificationTexts";
 import { pushClickUrl } from "./lib/push/swOptions";
 
@@ -70,8 +70,7 @@ self.addEventListener("message", handleMessageEvent);
 
 // nostr-push (NIP-WP): push / notificationclick / pushsubscriptionchange.
 // Every push shows a notification (iOS revokes subscriptions otherwise).
-// （`ServiceWorkerScopeLike` は DOM 型と互換でないためキャストする）
-installNostrPush(self as unknown as ServiceWorkerScopeLike, {
+installNostrPush(self, {
   icon: "/pwa-192x192.png",
   badge: "/pwa-64x64.png",
   texts: notificationTexts(self.navigator.language),
