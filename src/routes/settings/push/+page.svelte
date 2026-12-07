@@ -286,9 +286,14 @@
         {#if enabledHere && permission !== "granted"}
           <p class="text-red-500">{$_("push.permissionNeeded")}</p>
         {/if}
-        {#if enabledHere && prefs.attention === "repair"}
+        {#if enabledHere && (prefs.attention === "repair" || prefs.categoriesPending)}
           <div class="flex flex-col gap-2">
-            <p class="text-red-500">{$_("push.attention")}</p>
+            {#if prefs.attention === "repair"}
+              <p class="text-red-500">{$_("push.attention")}</p>
+            {/if}
+            {#if prefs.categoriesPending}
+              <p class="text-red-500">{$_("push.categoriesPending")}</p>
+            {/if}
             <button
               class="h-8 px-2 w-fit rounded-md bg-magnum-600 font-medium text-magnum-100 hover:opacity-75 active:opacity-50 disabled:opacity-25"
               disabled={busy}

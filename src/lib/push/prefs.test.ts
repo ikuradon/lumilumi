@@ -38,6 +38,7 @@ describe("local prefs", () => {
       categories: ["reply", "dm"],
       epoch: 2,
       attention: "repair" as const,
+      categoriesPending: true as const,
     };
     savePushPrefs(s, p);
     expect(loadPushPrefs(s)).toEqual(p);
@@ -50,7 +51,13 @@ describe("local prefs", () => {
     expect(loadPushPrefs(s)).toEqual({ enabled: false });
     s.setItem(
       PUSH_PREFS_KEY,
-      JSON.stringify({ enabled: "yes", sub: 1, categories: [1], gateway: "g" }),
+      JSON.stringify({
+        enabled: "yes",
+        sub: 1,
+        categories: [1],
+        gateway: "g",
+        categoriesPending: "yes",
+      }),
     );
     expect(loadPushPrefs(s)).toEqual({ enabled: false, gateway: "g" });
   });

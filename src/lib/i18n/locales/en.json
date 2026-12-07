@@ -606,6 +606,7 @@
       "testTitle": "Test notification",
       "testBody": "Notifications are working."
     },
+    "categoriesPending": "The notification categories you chose may not be saved at the gateway yet. Repair to apply them.",
     "attention": "Notifications on this device need to be repaired with your signer (the subscription could not be renewed automatically).",
     "repair": "Repair notifications"
   }

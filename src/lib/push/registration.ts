@@ -347,7 +347,10 @@ const stillSubscribed = async (
 
 /**
  * Create (or re-create) and adopt the gateway's stored settings; when the gateway answers
- * with another subscription than `prefs.sub`, the user's categories are applied to it. The SDK's `create` retires
+ * with another subscription than `prefs.sub`, the user's categories are applied to it. Once
+ * the gateway accepted the create, a failed categories step (the SDK's `incomplete`, or that
+ * PATCH) does not fail it: the subscription is saved with the user's categories marked
+ * `categoriesPending` for Repair. The SDK's `create` retires
  * the account's older records at this gateway and deletes them (leftovers are retried by
  * `retryRetiredDeletes`).
  * Before sending, under the caller's lock: the client's account is re-checked (a bound
@@ -390,37 +393,42 @@ const createAndAdopt = async (
       : {}),
   });
   let { settings } = result;
-  if (
-    categories &&
-    prefs.sub &&
-    settings.id !== prefs.sub &&
-    categoryChange(settings, categories)
-  ) {
-    // The gateway answered with another subscription of this account (it already held the
-    // endpoint): keep the user's categories rather than adopting its (DM included). Done
-    // before the commit, so a failure leaves the prefs (and the Repair mark) as they were.
-    try {
-      settings = await client.modify(settings.id, (cur) =>
-        categoryChange(cur, categories),
-      );
-    } catch (e) {
-      if (epochOf(loadPushPrefs(env.storage)) !== epoch) {
-        await dropAccounts(env, new Set([account]));
+  // From here on the record is stored (its token is the only one that works): nothing below
+  // fails the create. Categories the gateway may not hold stay pending for Repair.
+  let pending = false;
+  if (categories && categoryChange(settings, categories)) {
+    if (result.incomplete.some((i) => i.stage === "settings")) {
+      // The SDK's PATCH of a lost create's differences failed (or its outcome is unknown).
+      pending = true;
+    } else if (prefs.sub && settings.id !== prefs.sub) {
+      // The gateway answered with another subscription of this account (it already held the
+      // endpoint): keep the user's categories rather than adopting its (DM included).
+      try {
+        settings = await client.modify(settings.id, (cur) =>
+          categoryChange(cur, categories),
+        );
+      } catch (e) {
+        env.log?.("push: categories left for Repair", safeError(e));
+        pending = true;
       }
-      throw e;
     }
   }
-  const { attention: _done, ...rest } = prefs;
-  const next = adoptSettings(
-    {
-      ...rest,
-      gateway: client.origin,
-      account,
-      endpoint: subscription.endpoint,
-      vapidPublicKey: meta.vapid_public_key,
-    },
-    settings,
-  );
+  const { attention: _done, categoriesPending: _was, ...rest } = prefs;
+  const base: PushPrefs = {
+    ...rest,
+    gateway: client.origin,
+    account,
+    endpoint: subscription.endpoint,
+    vapidPublicKey: meta.vapid_public_key,
+  };
+  const next: PushPrefs = pending
+    ? {
+        ...base,
+        sub: settings.id,
+        categories: [...(categories as string[])],
+        categoriesPending: true,
+      }
+    : adoptSettings(base, settings);
   if (!commit(env, epoch, next, requireEnabled)) {
     // Disabled meanwhile: take the new registration down at once (bearer delete) and
     // drop the browser subscription unless another account still uses it.
@@ -677,7 +685,11 @@ export const readPushSettings = (
     const prefs = loadPushPrefs(env.storage);
     const client = currentClient(env, prefs, account);
     const settings = await client.read(prefs.sub as string);
-    if (!commit(env, epochOf(prefs), adoptSettings(prefs, settings))) {
+    // Pending categories are the user's: kept until Repair (or an edit) puts them there.
+    const next = prefs.categoriesPending
+      ? prefs
+      : adoptSettings(prefs, settings);
+    if (!commit(env, epochOf(prefs), next)) {
       throw new PushFlowError("cancelled");
     }
     return settings;
@@ -695,7 +707,8 @@ export const editCategories = (
     const settings = await client.modify(prefs.sub as string, (cur) =>
       categoryChange(cur, categories),
     );
-    if (!commit(env, epochOf(prefs), adoptSettings(prefs, settings))) {
+    const { categoriesPending: _done, ...rest } = prefs;
+    if (!commit(env, epochOf(prefs), adoptSettings(rest, settings))) {
       throw new PushFlowError("cancelled");
     }
     return settings;
@@ -780,9 +793,55 @@ export const runStartupUpkeep = async (
   });
 };
 
+/** A client with the user's signer bound to the registered account (as for Enable). */
+const signingClient = (
+  env: PushEnv,
+  gateway: string,
+  account: string,
+  currentAccount?: () => string,
+): PushClient =>
+  env.client(
+    gateway,
+    boundSigner(env.client(gateway).signer, account, currentAccount),
+  );
+
+/**
+ * Puts the user's pending categories on the current subscription (foreground, NIP-98) and
+ * clears the mark. A failure keeps the mark (and the categories) for the next Repair.
+ */
+const applyPendingCategories = async (
+  env: PushEnv,
+  account: string,
+  currentAccount?: () => string,
+): Promise<void> => {
+  const prefs = loadPushPrefs(env.storage);
+  const { categoriesPending, categories, sub, gateway } = prefs;
+  if (
+    !categoriesPending ||
+    !prefs.enabled ||
+    prefs.account !== account ||
+    !categories ||
+    !sub ||
+    !gateway
+  ) {
+    return;
+  }
+  const settings = await signingClient(
+    env,
+    gateway,
+    account,
+    currentAccount,
+  ).modify(sub, (cur) => categoryChange(cur, categories));
+  const { categoriesPending: _done, ...rest } = prefs;
+  if (!commit(env, epochOf(prefs), adoptSettings(rest, settings))) {
+    throw new PushFlowError("cancelled");
+  }
+};
+
 /**
  * The same upkeep in the foreground with the user's signer (settings "Repair"): may
- * re-create the subscription and sign NIP-98. Clears the attention mark on success.
+ * re-create the subscription and sign NIP-98. Clears the attention mark on success, then
+ * applies pending categories.
  */
 export const repairPush = (
   env: PushEnv,
@@ -798,6 +857,7 @@ export const repairPush = (
     const outcome = await upkeep(env, prefs, account, true, currentAccount);
     const { attention: _done, ...rest } = loadPushPrefs(env.storage);
     commit(env, epochOf(prefs), rest);
+    await applyPendingCategories(env, account, currentAccount);
     return outcome;
   });
 
@@ -821,10 +881,7 @@ const upkeep = async (
   // Foreground: the user's signer bound to the registered account (as for Enable).
   const gateway = prefs.gateway as string;
   const client = canSign
-    ? env.client(
-        gateway,
-        boundSigner(env.client(gateway).signer, account, currentAccount),
-      )
+    ? signingClient(env, gateway, account, currentAccount)
     : env.client(gateway, promptFreeSigner(account));
   /** The live signer (and logged-in account) must still be `account`. */
   const checkAccount = async () => {

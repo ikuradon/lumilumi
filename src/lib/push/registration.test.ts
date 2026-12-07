@@ -4,6 +4,7 @@ import {
   NostrPushClient,
   NostrPushError,
   type RecordStore,
+  type Settings,
   SignerMismatchError,
 } from "@nostr-push/sdk";
 import { finalizeEvent, generateSecretKey } from "nostr-tools";
@@ -243,6 +244,63 @@ describe("enablePush", () => {
     expect(settings.preferences.categories).toEqual(["zap"]);
     expect(p.categories).toEqual(["zap"]);
     expect(c.gw.calls.some((k) => k.startsWith("PATCH"))).toBe(false);
+  });
+});
+
+describe("create follow-ups that fail after the gateway accepted (incomplete)", () => {
+  /**
+   * The gateway stores Enable's create but its answer is lost: the retried POST is answered
+   * `200` with that subscription, whose settings differ (generation 1, same `create_id`).
+   */
+  const lostCreate = (categories: Settings["preferences"]["categories"]) => {
+    const held = c.gw.hold("POST /subscriptions");
+    void held.reached.then(() => {
+      const body = c.gw.bodies[c.gw.bodies.length - 1] as {
+        endpoint: string;
+        create_id: string;
+      };
+      const s = c.gw.seed(c.signer.pubkey, body.endpoint, { categories });
+      s.settings = { ...s.settings, create_id: body.create_id };
+      held.release();
+    });
+  };
+
+  it("Enable is saved with the categories pending; Repair applies them", async () => {
+    lostCreate(["dm", "mention"]);
+    c.gw.override("PATCH", { status: 503 });
+    const { prefs: p, settings } = await enable(["reply"]);
+    expect(settings.preferences.categories).toEqual(["dm", "mention"]);
+    expect(p).toMatchObject({
+      enabled: true,
+      sub: settings.id,
+      categories: ["reply"],
+      categoriesPending: true,
+    });
+    expect(prefs()).toEqual(p);
+    expect((await current()).map((x) => x.sub)).toEqual([settings.id]);
+    expect(await repair()).toBe("reconciled");
+    expect(prefs().categoriesPending).toBeUndefined();
+    expect(prefs().categories).toEqual(["reply"]);
+    expect(c.gw.subs.get(settings.id)!.settings.preferences.categories).toEqual(
+      ["reply"],
+    );
+  });
+
+  it("a category edit replaces the pending categories", async () => {
+    lostCreate(["dm", "mention"]);
+    c.gw.override("PATCH", { status: 503 });
+    await enable(["reply"]);
+    await editCategories(c.env, c.signer.pubkey, ["zap"]);
+    expect(prefs().categoriesPending).toBeUndefined();
+    expect(prefs().categories).toEqual(["zap"]);
+  });
+
+  it("without a failure the SDK's PATCH applies the categories (nothing pending)", async () => {
+    lostCreate(["dm", "mention"]);
+    const { prefs: p, settings } = await enable(["reply"]);
+    expect(settings.preferences.categories).toEqual(["reply"]);
+    expect(p.categoriesPending).toBeUndefined();
+    expect(p.categories).toEqual(["reply"]);
   });
 });
 
@@ -524,9 +582,8 @@ describe("start-up upkeep", () => {
     ).toEqual(["reply"]);
   });
 
-  it("replace 409 endpoint_exists: a failed category PATCH keeps the prefs and the Repair mark", async () => {
+  it("replace 409 endpoint_exists: a failed category PATCH saves the adopted subscription with the categories pending", async () => {
     await enable(["reply"]);
-    const old = prefs().sub!;
     const key = new Uint8Array(c.pm.subscription!.options.applicationServerKey);
     await c.pm.subscription!.unsubscribe();
     await c.pm.subscribe({ applicationServerKey: key });
@@ -534,15 +591,29 @@ describe("start-up upkeep", () => {
       categories: ["dm", "mention"],
     });
     expect((await upkeep()).outcome).toBe("needs-attention");
+    // The adoption PATCH and Repair's own retry both fail.
+    c.gw.override("PATCH", { status: 503 });
     c.gw.override("PATCH", { status: 503 });
     await expect(repair()).rejects.toMatchObject({ status: 503 });
     expect(prefs()).toMatchObject({
-      sub: old,
+      sub: other.settings.id,
       categories: ["reply"],
-      attention: "repair",
+      categoriesPending: true,
     });
-    expect((await upkeep()).outcome).toBe("needs-attention");
-    expect(await repair()).toBe("created");
+    expect(prefs().attention).toBeUndefined();
+    // A settings read shows the gateway's state but keeps the user's choice.
+    expect(
+      (await readPushSettings(c.env, c.signer.pubkey)).preferences.categories,
+    ).toEqual(["dm", "mention"]);
+    expect(prefs()).toMatchObject({
+      categories: ["reply"],
+      categoriesPending: true,
+    });
+    // Start-up upkeep never signs: the mark stays.
+    expect((await upkeep()).outcome).toBe("reconciled");
+    expect(prefs().categoriesPending).toBe(true);
+    expect(await repair()).toBe("reconciled");
+    expect(prefs().categoriesPending).toBeUndefined();
     expect(prefs()).toMatchObject({
       sub: other.settings.id,
       categories: ["reply"],

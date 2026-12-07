@@ -32,6 +32,11 @@ export interface PushPrefs {
   epoch?: number;
   /** Start-up upkeep needs a foreground action with the signer (re-create, NIP-98). */
   attention?: "repair";
+  /**
+   * `categories` are the user's choice but the gateway may not hold them (the subscription
+   * was stored, the PATCH that sets them failed): Repair applies them.
+   */
+  categoriesPending?: true;
 }
 
 export const emptyPushPrefs = (): PushPrefs => ({ enabled: false });
@@ -76,6 +81,9 @@ export const loadPushPrefs = (storage: KeyValueStorage): PushPrefs => {
   }
   if (r.attention === "repair") {
     prefs.attention = "repair";
+  }
+  if (r.categoriesPending === true) {
+    prefs.categoriesPending = true;
   }
   return prefs;
 };
