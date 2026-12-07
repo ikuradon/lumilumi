@@ -1,13 +1,14 @@
 /**
  * Notification taps (C4). A cold tap opens `/#nostr-push-tap=<id>`: the fragment is removed,
  * the stored routing is taken from IndexedDB and handled. A warm tap arrives as a
- * `nostr-push:click` message with the routing. Before anything is opened in the app, the
+ * `nostr-push:click` message with the full routing. Before anything is opened in the app, the
  * event is fetched by id from the user's read relays and checked (`checkTappedEvent`).
  * Everything else, and every failure, ends on `/notifications`.
  */
 import {
   checkTappedEvent,
   type NostrEvent,
+  type NotificationRouting,
   type RecordStore,
   type StoredTap,
   takeNotificationTap,
@@ -16,7 +17,7 @@ import {
 import { nip19 } from "nostr-tools";
 import { safeError } from "./registration";
 
-export type TapRouting = Omit<StoredTap, "shownAt">;
+export type TapRouting = NotificationRouting;
 
 export const NOTIFICATIONS_PATH = "/notifications";
 
@@ -185,18 +186,11 @@ export const handleColdTap = async (
   return routeTap(tap, deps);
 };
 
-/** Warm tap: the routing came with the message; its stored copy is dropped. */
-export const handleWarmTap = async (
+/**
+ * Warm tap: the routing came with the message (the Service Worker already deleted its
+ * stored copy).
+ */
+export const handleWarmTap = (
   routing: TapRouting,
-  store: RecordStore,
   deps: TapDeps,
-): Promise<string> => {
-  if (routing.tap) {
-    try {
-      await takeNotificationTap(store, routing.tap);
-    } catch (e) {
-      deps.log?.("push: tap record cleanup failed", safeError(e));
-    }
-  }
-  return routeTap(routing, deps);
-};
+): Promise<string> => routeTap(routing, deps);

@@ -239,11 +239,7 @@ export const handlePushMessage = async (data: {
 }): Promise<void> => {
   try {
     if (data.type === PUSH_MESSAGE_CLICK && data.notification) {
-      await handleWarmTap(
-        data.notification as TapRouting,
-        pushStore(),
-        tapDeps(false),
-      );
+      await handleWarmTap(data.notification as TapRouting, tapDeps(false));
     } else if (data.type === PUSH_MESSAGE_ENDPOINT_CHANGED) {
       await startPushUpkeep();
     }

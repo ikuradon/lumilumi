@@ -1,5 +1,4 @@
-import { MemoryRecordStore, type NostrEvent } from "@nostr-push/sdk";
-import { tapKey } from "@nostr-push/sw/store";
+import { MemoryRecordStore, type NostrEvent, tapKey } from "@nostr-push/sdk";
 import {
   finalizeEvent,
   generateSecretKey,
@@ -305,13 +304,11 @@ describe("cold and warm taps", () => {
     expect(d.paths).toEqual([]);
   });
 
-  it("warm tap drops the stored copy and routes the message routing", async () => {
+  it("warm tap routes the message routing", async () => {
     const reply = sign(1, [["p", user]]);
     const routing = routingFor(reply, "mention", { tap: tapId });
-    await store.setValue(tapKey(tapId), { ...routing, shownAt: now });
     const d = deps([reply]);
-    expect(await handleWarmTap(routing, store, d)).toBe(notePath(reply.id));
-    expect(await store.getValue(tapKey(tapId))).toBeUndefined();
+    expect(await handleWarmTap(routing, d)).toBe(notePath(reply.id));
   });
 });
 
