@@ -8,6 +8,7 @@
     advertisedOnly,
     loadPushPrefs,
     publicCategories,
+    PUSH_PREFS_CHANGED,
     toggleCategory,
     type PushPrefs,
   } from "#lib/push/prefs.ts";
@@ -17,6 +18,7 @@
     enablePush,
     isPreparedFor,
     prepareGateway,
+    PushFlowError,
     pushErrorText,
     readPushSettings,
     repairPush,
@@ -25,7 +27,7 @@
     type PreparedGateway,
     type PushEnv,
   } from "#lib/push/registration.ts";
-  import { signerLiveFor } from "#lib/push/signerState.ts";
+  import { onLiveSignerChange, signerLiveFor } from "#lib/push/signerState.ts";
 
   let env: PushEnv | undefined = $state.raw();
   let ready = $state(false);
@@ -82,11 +84,29 @@
   };
 
   /** Forget the loaded gateway, its selection and a pending DM consent. */
+  let loadGeneration = 0;
   const invalidate = () => {
+    loadGeneration++; // a Load still running will not be used
     prepared = undefined;
     dmConsentOpen = false;
     selected = enabledHere ? selected : [];
   };
+
+  onMount(() => {
+    // Another signer (nostr-login switch): a new Load and a fresh DM consent are needed.
+    const off = onLiveSignerChange(invalidate);
+    // Start-up upkeep (or another tab) changed the prefs: show the current state.
+    const onStorage = (e: StorageEvent) => {
+      if (e.storageArea === localStorage) reloadPrefs();
+    };
+    window.addEventListener(PUSH_PREFS_CHANGED, reloadPrefs);
+    window.addEventListener("storage", onStorage);
+    return () => {
+      off();
+      window.removeEventListener(PUSH_PREFS_CHANGED, reloadPrefs);
+      window.removeEventListener("storage", onStorage);
+    };
+  });
 
   onMount(async () => {
     const browser = await import("#lib/push/browser.ts");
@@ -119,15 +139,22 @@
 
   const loadGateway = () => {
     invalidate();
+    const generation = loadGeneration;
     return run(async () => {
       await signerLiveFor(account); // wait for nostr-login (window.nostr) first
       const p = await prepareGateway(env as PushEnv, gatewayInput, account);
+      if (generation !== loadGeneration) {
+        throw new PushFlowError("stale"); // URL or signer changed meanwhile
+      }
       gatewayInput = p.origin;
       prepared = p;
       const advertised = p.meta.preferences.categories;
-      selected = prefs.categories
-        ? advertisedOnly(prefs.categories, advertised)
-        : publicCategories(advertised);
+      // DM is never preselected: it needs a fresh consent for this account.
+      selected = (
+        prefs.categories
+          ? advertisedOnly(prefs.categories, advertised)
+          : publicCategories(advertised)
+      ).filter((c) => c !== "dm");
     });
   };
 
@@ -167,6 +194,7 @@
         prepared,
         gatewayInput,
         account,
+        currentAccount: () => lumiSetting.value.pubkey,
         categories: selected,
         requestPermission: () => Notification.requestPermission(),
       });
@@ -193,6 +221,10 @@
     run(async () => {
       await signerLiveFor(account);
       await repairPush(env as PushEnv, account);
+      reloadPrefs();
+      // Show what the gateway holds now (repair may have re-created the subscription).
+      settings = await readPushSettings(env as PushEnv, account);
+      selected = [...settings.preferences.categories];
       reloadPrefs();
     });
 

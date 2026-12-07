@@ -167,7 +167,7 @@
     ) {
       import("#lib/push/browser.ts")
         .then((m) => m.handlePushColdTap())
-        .catch((error) => console.warn("push: tap failed", error));
+        .catch(() => console.warn("push: tap failed"));
     }
   });
 
@@ -176,7 +176,7 @@
     if (isNostrPushMessage(event.data)) {
       import("#lib/push/browser.ts")
         .then((m) => m.handlePushMessage(event.data))
-        .catch((error) => console.warn("push: message failed", error));
+        .catch(() => console.warn("push: message failed"));
     }
   };
 
@@ -325,7 +325,7 @@
           if (nostrLoginInitialized) {
             import("#lib/push/browser.ts")
               .then((m) => m.startPushUpkeep())
-              .catch((error) => console.warn("push: start-up failed", error));
+              .catch(() => console.warn("push: start-up failed"));
           }
         }
       }

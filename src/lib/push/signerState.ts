@@ -15,20 +15,35 @@ export const nostrLoginReady: Promise<void> = new Promise((resolve) => {
 export const markNostrLoginReady = (): void => resolveReady();
 
 let livePubkey: string | undefined;
+const listeners = new Set<() => void>();
 
 export const liveSignerPubkey = (): string | undefined => livePubkey;
 
-/** `nlAuth` listener (registered before nostr-login `init`). */
+/** Calls `fn` whenever an `nlAuth` event arrives (the live signer may have changed). */
+export const onLiveSignerChange = (fn: () => void): (() => void) => {
+  listeners.add(fn);
+  return () => listeners.delete(fn);
+};
+
+/**
+ * `nlAuth` listener (registered before nostr-login `init`). A read-only session
+ * (`method: "readOnly"`) cannot sign and is not a live signer.
+ */
 export const trackNostrLoginAuth = (e: Event): void => {
   const detail = (e as CustomEvent).detail as
-    { type?: unknown; pubkey?: unknown } | undefined;
+    { type?: unknown; pubkey?: unknown; method?: unknown } | undefined;
   if (detail?.type === "logout") {
     livePubkey = undefined;
-  } else if (
-    (detail?.type === "login" || detail?.type === "signup") &&
-    typeof detail.pubkey === "string"
-  ) {
-    livePubkey = detail.pubkey;
+  } else if (detail?.type === "login" || detail?.type === "signup") {
+    livePubkey =
+      typeof detail.pubkey === "string" && detail.method !== "readOnly"
+        ? detail.pubkey
+        : undefined;
+  } else {
+    return;
+  }
+  for (const fn of listeners) {
+    fn();
   }
 };
 

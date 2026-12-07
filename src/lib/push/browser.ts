@@ -36,6 +36,7 @@ import {
   type TapDeps,
   type TapRouting,
 } from "./tap";
+import { PUSH_PREFS_CHANGED } from "./prefs";
 import { PUSH_MESSAGE_CLICK, PUSH_MESSAGE_ENDPOINT_CHANGED } from "./messages";
 
 const SW_READY_TIMEOUT_MS = 10_000;
@@ -107,6 +108,8 @@ export const startPushUpkeep = async (): Promise<void> => {
       currentPubkey: lumiSetting.value.pubkey,
     });
     console.log(`push: start-up upkeep ${result.outcome}`);
+    // An open settings page re-reads the prefs (for example the Repair notice).
+    window.dispatchEvent(new Event(PUSH_PREFS_CHANGED));
   } catch (e) {
     log("push: start-up upkeep failed", safeError(e));
   } finally {

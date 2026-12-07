@@ -138,3 +138,6 @@ export const adoptSettings = (
   sub: settings.id,
   categories: [...settings.preferences.categories],
 });
+
+/** Window event after a background flow (start-up upkeep) changed the stored prefs. */
+export const PUSH_PREFS_CHANGED = "lumilumi:push-prefs";
