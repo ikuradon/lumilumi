@@ -520,5 +520,88 @@
     "connectingDetail": "An error occurred while connecting to relays",
     "establishing": "Establishing secure connections...",
     "usingDefault": "kind:10002 not found, connecting to default relays"
+  },
+  "push": {
+    "title": "Push notifications (pilot)",
+    "description": "Receive Web Push notifications through a nostr-push gateway (NIP-WP). This is an experimental pilot.",
+    "settingsLink": "Push notifications (pilot)",
+    "unsupported": "This browser does not support Web Push notifications.",
+    "loginRequired": "Log in to set up notifications.",
+    "loading": "Loading...",
+    "gateway": {
+      "label": "Gateway URL",
+      "load": "Load",
+      "locked": "Turn notifications off to change the gateway.",
+      "name": "Gateway: {name}",
+      "access": "Access: {access}"
+    },
+    "categories": {
+      "label": "Notify me about",
+      "reply": "Replies",
+      "mention": "Mentions",
+      "repost": "Reposts",
+      "reaction": "Reactions",
+      "zap": "Zaps",
+      "dm": "Direct messages"
+    },
+    "dm": {
+      "label": "Direct message notifications",
+      "consentTitle": "Before you turn on DM notifications",
+      "consent1": "DM notifications are generic: they never show the sender or the message.",
+      "consent2": "The gateway receives your gift-wrapped (encrypted) DMs and learns who receives DMs and when.",
+      "consent3": "DMs you send yourself (their self-addressed copies) can alert your other devices.",
+      "agree": "Turn on DM notifications",
+      "cancel": "Cancel"
+    },
+    "preview": "A notification shows a text preview only for public notes that anyone can read. Everything else is shown as generic text.",
+    "enable": "Turn on notifications",
+    "disable": "Turn off notifications",
+    "test": "Send a test notification",
+    "testSent": "Test notification requested.",
+    "enabled": "Notifications are on for this device.",
+    "status": {
+      "label": "Status",
+      "active": "Active",
+      "pending_activation": "Waiting for activation",
+      "gone": "Not delivering (turn notifications off and on again)"
+    },
+    "permissionNeeded": "Notification permission is no longer granted. Turn notifications off and on again to re-enable them.",
+    "otherAccount": "This device is registered for another account. Remove that registration to set up notifications for the current account.",
+    "removeOther": "Remove registration",
+    "error": {
+      "generic": "Something went wrong: {message}",
+      "permission": "Notification permission was not granted.",
+      "account": "The signer's account differs from the logged-in account.",
+      "notEnabled": "Notifications are not on.",
+      "unsupportedGateway": "This gateway uses an unsupported protocol version.",
+      "gateway": "The gateway answered {status} {code}"
+    },
+    "tap": {
+      "title": "Notification",
+      "otherAccount": "That notification was for another account.",
+      "failed": "Could not open that notification. Showing your notifications instead."
+    },
+    "sw": {
+      "appName": "lumilumi",
+      "genericTitle": "New notification",
+      "genericBody": "Open the app to see it.",
+      "categoryTitles": {
+        "dm": "New direct message",
+        "reply": "New reply",
+        "mention": "New mention",
+        "repost": "New repost",
+        "reaction": "New reaction",
+        "zap": "New zap"
+      },
+      "wakeTitle": "New notifications",
+      "wakeBody": "Open the app to see them.",
+      "wakeBodyCount": "{count} new notifications",
+      "activationTitle": "Notifications enabled",
+      "activationBody": "This device will now receive notifications.",
+      "expiringTitle": "Notifications",
+      "expiringBody": "Notifications on this device are being renewed. If this keeps appearing, open the app.",
+      "testTitle": "Test notification",
+      "testBody": "Notifications are working."
+    }
   }
 }
