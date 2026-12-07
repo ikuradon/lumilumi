@@ -22,11 +22,13 @@ describe("notificationTexts", () => {
     }
   });
 
-  it("wake body with a count", () => {
-    expect(notificationTexts("en").wakeBody(3)).toBe("3 new notifications");
-    expect(notificationTexts("ja").wakeBody(3)).toBe("3 件の新しい通知");
-    expect(notificationTexts("en").wakeBody(undefined)).toBe(
-      "Open the app to see them.",
+  it("wake body is a string, with a {count} form", () => {
+    expect(notificationTexts("en").wakeBody).toBe("Open the app to see them.");
+    expect(notificationTexts("en").wakeBodyCount).toBe(
+      "{count} new notifications",
+    );
+    expect(notificationTexts("ja").wakeBodyCount).toBe(
+      "{count} 件の新しい通知",
     );
   });
 });

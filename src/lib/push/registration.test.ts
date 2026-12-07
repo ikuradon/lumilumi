@@ -253,8 +253,13 @@ describe("one current record per (gateway, account)", () => {
     await c.pm.subscription!.unsubscribe();
     savePushPrefs(c.storage, { ...prefs(), sub: undefined });
     expect((await upkeep()).outcome).toBe("needs-attention");
-    expect(await repair()).toBe("created");
+    // The create's own delete of the old record and the next start's retry both fail.
     c.gw.override("DELETE", { status: 503 });
+    c.gw.override("DELETE", { status: 503 });
+    expect(await repair()).toBe("created");
+    expect(
+      (await c.store.listRecords()).find((x) => x.sub === first)?.retired,
+    ).toBe(true);
     const r = await upkeep();
     expect(r.pendingDeletes).toBe(1);
     expect(
