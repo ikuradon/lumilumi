@@ -507,6 +507,67 @@ describe("start-up upkeep", () => {
     expect((await current()).map((x) => x.sub)).toEqual([other.settings.id]);
   });
 
+  it("replace 409 endpoint_exists: repair keeps the user's categories on the adopted subscription", async () => {
+    await enable(["reply"]);
+    const key = new Uint8Array(c.pm.subscription!.options.applicationServerKey);
+    await c.pm.subscription!.unsubscribe();
+    await c.pm.subscribe({ applicationServerKey: key });
+    const other = c.gw.seed(c.signer.pubkey, c.pm.subscription!.endpoint, {
+      categories: ["dm", "mention"],
+    });
+    expect((await upkeep()).outcome).toBe("needs-attention");
+    expect(await repair()).toBe("created");
+    expect(prefs().sub).toBe(other.settings.id);
+    expect(prefs().categories).toEqual(["reply"]);
+    expect(
+      c.gw.subs.get(other.settings.id)!.settings.preferences.categories,
+    ).toEqual(["reply"]);
+  });
+
+  /**
+   * The Service Worker flags the record (`endpointNeedsUpdate`) between the upkeep's record
+   * read and `reconcile`, and another subscription already holds the endpoint.
+   */
+  const flagBeforeReconcile = (sub: string) => {
+    // The gateway knows our subscription under an older endpoint (endpoints are unique).
+    c.gw.subs.get(sub)!.endpoint = "https://push.example.com/old";
+    const orig = c.env.client;
+    c.env.client = (gateway, signer) => {
+      const client = orig(gateway, signer);
+      const reconcile = client.reconcile.bind(client);
+      client.reconcile = async (opts) => {
+        for (const r of await c.store.listRecords()) {
+          if (!r.retired) {
+            await c.store.putRecord({ ...r, endpointNeedsUpdate: true });
+          }
+        }
+        return reconcile(opts);
+      };
+      return client;
+    };
+  };
+
+  it("reconcile repair needs the signer at start-up: attention, no signer call", async () => {
+    await enable();
+    const sub = prefs().sub!;
+    flagBeforeReconcile(sub);
+    c.gw.seed(c.signer.pubkey, c.pm.subscription!.endpoint);
+    expect((await upkeep()).outcome).toBe("needs-attention");
+    expect(prefs().sub).toBe(sub);
+    expect(prefs().attention).toBe("repair");
+  });
+
+  it("reconcile drops our subscription for the endpoint's holder: repair adopts it", async () => {
+    await enable();
+    const sub = prefs().sub!;
+    flagBeforeReconcile(sub);
+    const other = c.gw.seed(c.signer.pubkey, c.pm.subscription!.endpoint);
+    expect(await repair()).toBe("created");
+    expect(prefs().sub).toBe(other.settings.id);
+    expect(c.gw.subs.has(sub)).toBe(false);
+    expect((await current()).map((x) => x.sub)).toEqual([other.settings.id]);
+  });
+
   it("errors never escape", async () => {
     await enable();
     c.gw.override("GET /.well-known", { status: 500 });

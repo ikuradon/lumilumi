@@ -346,7 +346,8 @@ const stillSubscribed = async (
 };
 
 /**
- * Create (or re-create) and adopt the gateway's stored settings. The SDK's `create` retires
+ * Create (or re-create) and adopt the gateway's stored settings; when the gateway answers
+ * with another subscription than `prefs.sub`, the user's categories are applied to it. The SDK's `create` retires
  * the account's older records at this gateway and deletes them (leftovers are retried by
  * `retryRetiredDeletes`).
  * Before sending, under the caller's lock: the client's account is re-checked (a bound
@@ -404,6 +405,23 @@ const createAndAdopt = async (
     // drop the browser subscription unless another account still uses it.
     await dropAccounts(env, new Set([account]));
     throw new PushFlowError("cancelled");
+  }
+  if (
+    categories &&
+    prefs.sub &&
+    result.settings.id !== prefs.sub &&
+    categoryChange(result.settings, categories)
+  ) {
+    // The gateway answered with another subscription of this account (it already held the
+    // endpoint): keep the user's categories rather than adopting its (DM included).
+    const settings = await client.modify(result.settings.id, (cur) =>
+      categoryChange(cur, categories),
+    );
+    const kept = adoptSettings(next, settings);
+    if (!commit(env, epoch, kept, requireEnabled)) {
+      throw new PushFlowError("cancelled");
+    }
+    return { prefs: kept, result: { ...result, settings } };
   }
   return { prefs: next, result };
 };
