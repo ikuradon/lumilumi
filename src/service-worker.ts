@@ -21,6 +21,7 @@ import type { ManifestEntry } from "workbox-build";
 import type { StrategyHandler } from "workbox-strategies";
 import { installNostrPush, type ServiceWorkerScopeLike } from "@nostr-push/sw";
 import { notificationTexts } from "./lib/push/notificationTexts";
+import { pushClickUrl } from "./lib/push/swOptions";
 
 // Give TypeScript the correct global.
 declare let self: ServiceWorkerGlobalScope;
@@ -74,6 +75,7 @@ installNostrPush(self as unknown as ServiceWorkerScopeLike, {
   icon: "/pwa-192x192.png",
   badge: "/pwa-64x64.png",
   texts: notificationTexts(self.navigator.language),
+  clickUrl: pushClickUrl(self.location.origin),
   onError: (stage) => console.warn("[SW] nostr-push", stage),
 });
 
