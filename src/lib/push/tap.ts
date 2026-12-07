@@ -1,43 +1,15 @@
 /**
- * Notification taps (C4). A cold tap opens `/#nostr-push-tap=<id>`: the fragment is removed,
- * the stored routing is taken from IndexedDB and handled. A warm tap arrives as a
- * `nostr-push:click` message with the full routing. Before anything is opened in the app, the
- * event is fetched by id from the user's read relays and checked (`checkTappedEvent`).
- * Everything else, and every failure, ends on `/notifications`.
+ * Notification taps: what lumilumi does with a click the push manager delivered. The manager
+ * fetched and checked the event (approved relays only, signature, recipient); this module
+ * only chooses the route. Everything that is not a verified event of the active account ends
+ * on `/notifications`.
  */
-import {
-  checkTappedEvent,
-  type NostrEvent,
-  type NotificationRouting,
-  type RecordStore,
-  type StoredTap,
-  takeNotificationTap,
-  tapIdFromHash,
-} from "@nostr-push/sdk";
+import type { NotificationClick } from "@nostr-push/sdk/manager/core";
 import { nip19 } from "nostr-tools";
-import { safeError } from "./registration";
-
-export type TapRouting = NotificationRouting;
 
 export const NOTIFICATIONS_PATH = "/notifications";
 
 export type TapToast = "other-account" | "failed";
-
-export interface TapDeps {
-  /** The logged-in account (`lumiSetting.value.pubkey`). */
-  currentPubkey: () => string;
-  /** The account's configured read relays (`configuredReadRelays`; empty after a timeout). */
-  readRelays: () => Promise<string[]>;
-  /** Fetches an event by id from these relays, with the relay it came from. */
-  fetchEvent: (
-    id: string,
-    relays: string[],
-  ) => Promise<{ event: NostrEvent; from: string } | undefined>;
-  goto: (path: string) => unknown;
-  toast: (kind: TapToast) => void;
-  /** Gets an operation name and a safe summary only. */
-  log?: (message: string, detail?: string) => void;
-}
 
 /**
  * The read relays the account configured, the only relays a tapped event is fetched from
@@ -68,32 +40,23 @@ export const configuredReadRelays = (
   return [...new Set(urls.filter((u) => /^wss?:\/\//.test(u)))];
 };
 
-const lastETag = (event: NostrEvent): string | undefined => {
-  const tags = event.tags.filter(
-    (t) =>
-      t[0] === "e" && typeof t[1] === "string" && /^[0-9a-f]{64}$/.test(t[1]),
-  );
-  return tags[tags.length - 1]?.[1];
-};
-
 /**
- * Where a checked event leads: replies and mentions open the event itself; reactions,
- * reposts and zaps open the note they refer to (last `e` tag); anything else: none.
+ * Polls `read` until it gives relays (the app's settings and kind:10002 load after start-up)
+ * or `timeoutMs` passed; then whatever it gives, possibly `[]` (the manager ends the tap with
+ * `noRelays`).
  */
-export const tapTargetId = (
-  event: NostrEvent,
-  category: string | undefined,
-): string | undefined => {
-  switch (category) {
-    case "reply":
-    case "mention":
-      return event.id;
-    case "reaction":
-    case "repost":
-    case "zap":
-      return lastETag(event);
-    default:
-      return undefined;
+export const waitReadRelays = async (
+  read: () => string[],
+  timeoutMs: number,
+  pollMs = 250,
+): Promise<string[]> => {
+  const deadline = Date.now() + timeoutMs;
+  for (;;) {
+    const urls = read();
+    if (urls.length > 0 || Date.now() >= deadline) {
+      return urls;
+    }
+    await new Promise((r) => setTimeout(r, pollMs));
   }
 };
 
@@ -101,96 +64,25 @@ export const tapTargetId = (
 export const notePath = (id: string): string =>
   `/${nip19.neventEncode({ id })}`;
 
-/** Handles one tap and returns the path it navigated to. */
-export const routeTap = async (
-  routing: TapRouting,
-  deps: TapDeps,
-): Promise<string> => {
-  const fallback = async (toast?: TapToast, why?: string) => {
-    if (toast) {
-      deps.toast(toast);
-    }
-    if (why) {
-      deps.log?.(`push: tap opened notifications (${why})`);
-    }
-    await deps.goto(NOTIFICATIONS_PATH);
-    return NOTIFICATIONS_PATH;
-  };
+/** Where a delivered click leads, and the toast to show on the way. */
+export const clickRoute = (
+  click: NotificationClick,
+): { path: string; toast?: TapToast } => {
+  if (click.failure === "otherAccount") {
+    return { path: NOTIFICATIONS_PATH, toast: "other-account" };
+  }
+  if (click.verified && click.target) {
+    // The account may have changed after the check (computed at delivery).
+    return click.forActiveAccount
+      ? { path: notePath(click.target.id) }
+      : { path: NOTIFICATIONS_PATH, toast: "other-account" };
+  }
   if (
-    routing.type !== "event" ||
-    !routing.id ||
-    !routing.to ||
-    routing.category === "dm"
+    click.failure === "noRelays" ||
+    click.failure === "notFound" ||
+    click.failure === "invalid"
   ) {
-    return fallback();
+    return { path: NOTIFICATIONS_PATH, toast: "failed" };
   }
-  // Wait for the app's settings and relays first (the account is empty before that).
-  const relays = await deps.readRelays();
-  if (routing.to !== deps.currentPubkey()) {
-    return fallback("other-account");
-  }
-  if (relays.length === 0) {
-    return fallback("failed", "no read relays");
-  }
-  let fetched: Awaited<ReturnType<TapDeps["fetchEvent"]>>;
-  try {
-    fetched = await deps.fetchEvent(routing.id, relays);
-  } catch (e) {
-    deps.log?.("push: tapped event fetch failed", safeError(e));
-    fetched = undefined;
-  }
-  if (!fetched) {
-    return fallback("failed", "event not found");
-  }
-  const check = checkTappedEvent(routing, fetched.event, {
-    fetchedFrom: fetched.from,
-    approvedRelays: relays,
-  });
-  if (!check.ok) {
-    return fallback("failed", `check: ${check.reason}`);
-  }
-  const target = tapTargetId(fetched.event, routing.category);
-  if (!target) {
-    return fallback();
-  }
-  const path = notePath(target);
-  await deps.goto(path);
-  return path;
+  return { path: NOTIFICATIONS_PATH };
 };
-
-/**
- * Cold tap: `hash` is `location.hash`. Returns `false` (and does nothing) without a tap id.
- * The fragment is removed before anything else.
- */
-export const handleColdTap = async (
-  hash: string,
-  store: RecordStore,
-  stripFragment: () => unknown,
-  deps: TapDeps,
-): Promise<string | false> => {
-  const id = tapIdFromHash(hash);
-  if (!id) {
-    return false;
-  }
-  await stripFragment();
-  let tap: StoredTap | undefined;
-  try {
-    tap = await takeNotificationTap(store, id);
-  } catch (e) {
-    deps.log?.("push: tap record unavailable", safeError(e));
-  }
-  if (!tap) {
-    await deps.goto(NOTIFICATIONS_PATH);
-    return NOTIFICATIONS_PATH;
-  }
-  return routeTap(tap, deps);
-};
-
-/**
- * Warm tap: the routing came with the message (the Service Worker already deleted its
- * stored copy).
- */
-export const handleWarmTap = (
-  routing: TapRouting,
-  deps: TapDeps,
-): Promise<string> => routeTap(routing, deps);

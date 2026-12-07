@@ -533,7 +533,8 @@
       "load": "Load",
       "locked": "Turn notifications off to change the gateway.",
       "name": "Gateway: {name}",
-      "access": "Access: {access}"
+      "access": "Access: {access}",
+      "inUse": "This device already uses another gateway. Turn its notifications off first."
     },
     "categories": {
       "label": "Notify me about",
@@ -566,7 +567,7 @@
       "gone": "Not delivering (turn notifications off and on again)"
     },
     "permissionNeeded": "Notification permission is no longer granted. Turn notifications off and on again to re-enable them.",
-    "otherAccount": "This device is registered for another account. Remove that registration to set up notifications for the current account.",
+    "otherAccount": "This device also receives notifications for another account. You can turn them on for this account too, or remove the other registration.",
     "removeOther": "Remove registration",
     "error": {
       "generic": "Something went wrong: {message}",
@@ -577,7 +578,13 @@
       "gateway": "The gateway answered {status} {code}",
       "stale": "Load the gateway again before turning notifications on.",
       "cancelled": "Notifications were turned off while this was in progress.",
-      "retry": "The browser subscription changed meanwhile. Please try again."
+      "tapAgain": "Please press the button again.",
+      "readOnlySigner": "Log in with a method that can sign (not read-only) to change notifications.",
+      "signer": "The signer did not respond or the signature was declined.",
+      "staleConsent": "The account or notifications changed meanwhile. Please agree to DM notifications again.",
+      "retryLater": "The gateway could not be reached. Please try again later.",
+      "invalidGateway": "Enter a valid gateway URL.",
+      "limit": "This account has too many registrations at the gateway. Remove old ones first."
     },
     "tap": {
       "title": "Notification",
@@ -608,6 +615,7 @@
     },
     "categoriesPending": "The notification categories you chose may not be saved at the gateway yet. Repair to apply them.",
     "attention": "Notifications on this device need to be repaired with your signer (the subscription could not be renewed automatically).",
-    "repair": "Repair notifications"
+    "repair": "Repair notifications",
+    "installRequired": "On iPhone and iPad, add lumilumi to the Home Screen and open it from there to use notifications."
   }
 }

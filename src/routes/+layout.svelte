@@ -76,11 +76,8 @@
 
   import LoginUserContacts from "#lib/components/renderSnippets/nostr/LoginUserContacts.svelte";
   import { saveLocalStorage } from "#lib/func/storage.ts";
-  import { isNostrPushMessage } from "#lib/push/messages.ts";
-  import {
-    markNostrLoginReady,
-    trackNostrLoginAuth,
-  } from "#lib/push/signerState.ts";
+  import { isNostrPushMessage } from "@nostr-push/sw/messages";
+  import { nostrLoginPresence } from "#lib/push/signerState.ts";
 
   // プロパティ定義
   let { data, children }: { 
@@ -165,8 +162,11 @@
       navigation.type === "enter" &&
       location.hash.includes("nostr-push-tap=")
     ) {
-      import("#lib/push/browser.ts")
-        .then((m) => m.handlePushColdTap())
+      import("#lib/push/manager.ts")
+        .then((m) => {
+          pushModule = m;
+          return m.handlePushColdTap();
+        })
         .catch(() => console.warn("push: tap failed"));
     }
   });
@@ -174,11 +174,22 @@
   // プッシュ通知（nostr-push）: Service Worker からのメッセージ（起動中の通知タップ等）
   const handleSwMessage = (event: MessageEvent) => {
     if (isNostrPushMessage(event.data)) {
-      import("#lib/push/browser.ts")
-        .then((m) => m.handlePushMessage(event.data))
+      import("#lib/push/manager.ts")
+        .then((m) => {
+          pushModule = m;
+          return m.handlePushMessage(event.data);
+        })
         .catch(() => console.warn("push: message failed"));
     }
   };
+
+  // プッシュ通知（nostr-push）: ログイン中のアカウントをマネージャーに伝える（読み込み後のみ）
+  let pushModule: typeof import("#lib/push/manager.ts") | undefined =
+    $state.raw();
+  $effect(() => {
+    const pubkey = lumiSetting.value.pubkey;
+    pushModule?.syncPushAccount(pubkey);
+  });
 
   // 前回のpubkeyを記録（重複イベント防止用）
   let previousPubkey: string | undefined = $state(lumiSetting.value.pubkey);
@@ -258,8 +269,8 @@
   // マウント時の初期化処理
   onMount(() => {
     document.addEventListener("nlAuth", handleNlAuth);
-    // プッシュ通知: nostr-login が実際に認証した署名者を記録（init より前に登録）
-    document.addEventListener("nlAuth", trackNostrLoginAuth);
+    // プッシュ通知: nostr-login の署名者の状態を追跡（init より前に開始）
+    const pushPresence = nostrLoginPresence();
     navigator.serviceWorker?.addEventListener("message", handleSwMessage);
 
     // 非同期初期化処理
@@ -318,13 +329,16 @@
             console.log("Nostr Login initialization error:", error);
           }
 
-          // プッシュ通知: nostr-login の準備完了を通知（設定画面は署名者の利用をこれまで待つ）
-          markNostrLoginReady();
+          // プッシュ通知: nostr-login の準備完了を通知（署名を使う操作はこれまで待つ）
+          pushPresence.ready();
 
-          // プッシュ通知の起動時処理（bearer のみ、署名者は使わない）
+          // プッシュ通知の起動時処理（署名者は使わない）
           if (nostrLoginInitialized) {
-            import("#lib/push/browser.ts")
-              .then((m) => m.startPushUpkeep())
+            import("#lib/push/manager.ts")
+              .then((m) => {
+                pushModule = m;
+                m.startPush();
+              })
               .catch(() => console.warn("push: start-up failed"));
           }
         }
@@ -334,7 +348,6 @@
     // クリーンアップ関数を返す
     return () => {
       document.removeEventListener("nlAuth", handleNlAuth);
-      document.removeEventListener("nlAuth", trackNostrLoginAuth);
       navigator.serviceWorker?.removeEventListener("message", handleSwMessage);
     };
   });

@@ -1,22 +1,30 @@
-import { MemoryRecordStore, type NostrEvent, tapKey } from "@nostr-push/sdk";
+import {
+  MemoryRecordStore,
+  type NostrEvent,
+  type NotificationRouting,
+  tapKey,
+} from "@nostr-push/sdk";
+import type { NotificationClick } from "@nostr-push/sdk/manager/core";
 import {
   finalizeEvent,
   generateSecretKey,
   getPublicKey,
   nip19,
 } from "nostr-tools";
-import { beforeEach, describe, expect, it, vi } from "vitest";
+import { describe, expect, it, vi } from "vitest";
 import {
+  clickRoute,
   configuredReadRelays,
-  handleColdTap,
-  handleWarmTap,
   NOTIFICATIONS_PATH,
   notePath,
-  routeTap,
-  type TapDeps,
-  type TapRouting,
-  tapTargetId,
+  waitReadRelays,
 } from "./tap";
+import {
+  FakeGateway,
+  FakePushManager,
+  fakeFetcher,
+  testPush,
+} from "./testing";
 
 const RELAY = "wss://relay.example.com/";
 const OTHER_RELAY = "wss://evil.example.org/";
@@ -32,8 +40,8 @@ const sign = (kind: number, tags: string[][], content = "hi"): NostrEvent =>
 const routingFor = (
   event: NostrEvent,
   category: string,
-  extra: Partial<TapRouting> = {},
-): TapRouting => ({
+  extra: Partial<NotificationRouting> = {},
+): NotificationRouting => ({
   gateway: "https://gw.example.com",
   api: "https://gw.example.com/api",
   sub: "sub1",
@@ -46,275 +54,188 @@ const routingFor = (
   ...extra,
 });
 
-interface Spy extends TapDeps {
-  paths: string[];
-  toasts: string[];
-  fetched: string[][];
-}
-
-const deps = (
-  events: NostrEvent[],
-  opts: { relays?: string[]; from?: string; pubkey?: string } = {},
-): Spy => {
-  const d: Spy = {
-    paths: [],
-    toasts: [],
-    fetched: [],
-    currentPubkey: () => opts.pubkey ?? user,
-    readRelays: async () => opts.relays ?? [RELAY],
-    fetchEvent: async (id, relays) => {
-      d.fetched.push(relays);
-      const event = events.find((e) => e.id === id);
-      return event ? { event, from: opts.from ?? RELAY } : undefined;
+/**
+ * Runs one click through the real manager (relays as lumilumi passes them, a fake fetcher)
+ * and returns the route lumilumi takes for it.
+ */
+const deliver = async (
+  routing: NotificationRouting,
+  o: {
+    events?: Record<string, NostrEvent[]>;
+    relays?: string[];
+    account?: string;
+    cold?: boolean;
+  } = {},
+) => {
+  const asked: string[][] = [];
+  const store = new MemoryRecordStore();
+  const tapId = "T".repeat(22);
+  const cleared: string[] = [];
+  const push = testPush({
+    gw: new FakeGateway(),
+    pm: new FakePushManager(),
+    store,
+    relays: () => o.relays ?? [RELAY],
+    fetcher: fakeFetcher(o.events ?? {}, asked),
+    tapTimeouts: { account: 50, relays: 200, fetch: 200 },
+    href: `https://lumilumi.example/#nostr-push-tap=${tapId}`,
+    clearTapFragment: (url) => {
+      cleared.push(url.href);
     },
-    goto: (path) => {
-      d.paths.push(path);
-    },
-    toast: (kind) => {
-      d.toasts.push(kind);
-    },
-  };
-  return d;
+  });
+  await push.setAccount(o.account ?? user);
+  await push.start();
+  const click = new Promise<NotificationClick>((r) =>
+    push.onNotificationClick(r),
+  );
+  if (o.cold) {
+    await store.setValue(tapKey(tapId), {
+      ...routing,
+      tap: tapId,
+      shownAt: Math.floor(Date.now() / 1000),
+    });
+    expect(await push.handleColdTap()).toBe(true);
+  } else {
+    expect(
+      await push.handleMessage({
+        type: "nostr-push:click",
+        notification: routing,
+      }),
+    ).toBe(true);
+  }
+  const c = await click;
+  push.dispose();
+  return { route: clickRoute(c), click: c, asked, cleared };
 };
 
-describe("routeTap", () => {
+describe("taps through the manager", () => {
   it("opens a verified reply", async () => {
-    const reply = sign(1, [
-      ["e", noteId],
-      ["p", user],
-    ]);
-    const d = deps([reply]);
-    expect(await routeTap(routingFor(reply, "reply"), d)).toBe(
-      notePath(reply.id),
-    );
-    expect(d.paths).toEqual([notePath(reply.id)]);
-    expect(d.toasts).toEqual([]);
-    // fetched from the approved read relays, never from the payload hint
-    expect(d.fetched).toEqual([[RELAY]]);
-  });
-
-  it("opens the reacted note for a reaction, repost and zap", async () => {
-    const reaction = sign(
-      7,
-      [
-        ["e", "b".repeat(64)],
-        ["e", noteId],
-        ["p", user],
-      ],
-      "+",
-    );
-    const repost = sign(6, [
-      ["e", noteId, RELAY],
-      ["p", user],
-    ]);
-    const zap = sign(9735, [
-      ["p", user],
-      ["e", noteId],
-    ]);
-    for (const [ev, cat] of [
-      [reaction, "reaction"],
-      [repost, "repost"],
-      [zap, "zap"],
-    ] as const) {
-      const d = deps([ev]);
-      expect(await routeTap(routingFor(ev, cat), d)).toBe(notePath(noteId));
-    }
-  });
-
-  it("nevent carries no relay hint", () => {
-    const decoded = nip19.decode(notePath(noteId).slice(1));
-    expect(decoded).toEqual({
-      type: "nevent",
-      data: { id: noteId, relays: [] },
+    const reply = sign(1, [["p", user]]);
+    const { route, asked } = await deliver(routingFor(reply, "reply"), {
+      events: { [RELAY]: [reply] },
     });
+    expect(route).toEqual({ path: notePath(reply.id) });
+    expect(asked).toEqual([[RELAY]]);
   });
 
-  it("a zap without a note target goes to notifications", async () => {
-    const zap = sign(9735, [["p", user]]);
-    const d = deps([zap]);
-    expect(await routeTap(routingFor(zap, "zap"), d)).toBe(NOTIFICATIONS_PATH);
-    expect(d.toasts).toEqual([]);
+  it("opens the reacted note for a reaction", async () => {
+    const reaction = sign(7, [
+      ["e", "b".repeat(64)],
+      ["e", noteId],
+      ["p", user],
+    ]);
+    const { route } = await deliver(routingFor(reaction, "reaction"), {
+      events: { [RELAY]: [reaction] },
+    });
+    expect(route).toEqual({ path: notePath(noteId) });
   });
 
-  it("dm, test and control notifications go to notifications without fetching", async () => {
-    const d = deps([]);
-    const base = { gateway: null, sub: "s", to: user } as const;
-    for (const r of [
-      { ...base, type: "event", id: noteId, kind: 1059, category: "dm" },
-      { ...base, type: "test" },
-      { ...base, type: "wake" },
-      { ...base, type: "generic" },
-      { ...base, type: "event" },
-    ] as TapRouting[]) {
-      expect(await routeTap(r, d)).toBe(NOTIFICATIONS_PATH);
-    }
-    expect(d.fetched).toEqual([]);
-    expect(d.toasts).toEqual([]);
+  it("a cold tap clears the fragment and routes the stored tap", async () => {
+    const reply = sign(1, [["p", user]]);
+    const { route, cleared } = await deliver(routingFor(reply, "mention"), {
+      events: { [RELAY]: [reply] },
+      cold: true,
+    });
+    expect(cleared).toEqual(["https://lumilumi.example/"]);
+    expect(route).toEqual({ path: notePath(reply.id) });
+  });
+
+  it("never asks nor accepts the payload's relay hint", async () => {
+    const reply = sign(1, [["p", user]]);
+    const { route, asked } = await deliver(routingFor(reply, "reply"), {
+      events: { [OTHER_RELAY]: [reply] },
+    });
+    expect(asked.flat()).not.toContain(OTHER_RELAY);
+    expect(route).toEqual({ path: NOTIFICATIONS_PATH, toast: "failed" });
+  });
+
+  it("a tampered event is not opened", async () => {
+    const reply = sign(1, [["p", user]]);
+    const forged = { ...reply, content: "changed" };
+    const { route } = await deliver(routingFor(reply, "reply"), {
+      events: { [RELAY]: [forged] },
+    });
+    expect(route).toEqual({ path: NOTIFICATIONS_PATH, toast: "failed" });
   });
 
   it("another account: toast and notifications", async () => {
     const reply = sign(1, [["p", user]]);
-    const d = deps([reply], { pubkey: "c".repeat(64) });
-    expect(await routeTap(routingFor(reply, "reply"), d)).toBe(
-      NOTIFICATIONS_PATH,
-    );
-    expect(d.toasts).toEqual(["other-account"]);
-    expect(d.fetched).toEqual([]);
+    const { route, asked } = await deliver(routingFor(reply, "reply"), {
+      events: { [RELAY]: [reply] },
+      account: getPublicKey(generateSecretKey()),
+    });
+    expect(route).toEqual({ path: NOTIFICATIONS_PATH, toast: "other-account" });
+    expect(asked).toEqual([]);
   });
 
-  it("no read relays (timeout): notifications", async () => {
+  it("no read relays: notifications with the failure toast", async () => {
     const reply = sign(1, [["p", user]]);
-    const d = deps([reply], { relays: [] });
-    expect(await routeTap(routingFor(reply, "reply"), d)).toBe(
-      NOTIFICATIONS_PATH,
-    );
-    expect(d.toasts).toEqual(["failed"]);
+    const { route, click } = await deliver(routingFor(reply, "reply"), {
+      events: { [RELAY]: [reply] },
+      relays: [],
+    });
+    expect(click.failure).toBe("noRelays");
+    expect(route).toEqual({ path: NOTIFICATIONS_PATH, toast: "failed" });
   });
 
-  it("event not found or fetch error: notifications", async () => {
+  it("dm and test notifications go to notifications without fetching", async () => {
     const reply = sign(1, [["p", user]]);
-    const d = deps([]);
-    expect(await routeTap(routingFor(reply, "reply"), d)).toBe(
-      NOTIFICATIONS_PATH,
-    );
-    const e = deps([reply]);
-    e.fetchEvent = async () => {
-      throw new Error("closed");
-    };
-    expect(await routeTap(routingFor(reply, "reply"), e)).toBe(
-      NOTIFICATIONS_PATH,
-    );
-    expect([...d.toasts, ...e.toasts]).toEqual(["failed", "failed"]);
-  });
-
-  describe("verification failures end on notifications", () => {
-    const reply = sign(1, [["p", user]]);
-    const cases: [string, NostrEvent, TapRouting, { from?: string }][] = [
-      [
-        "unapproved relay",
-        reply,
-        routingFor(reply, "reply"),
-        { from: OTHER_RELAY },
-      ],
-      [
-        "bad signature",
-        { ...reply, content: "tampered" },
-        routingFor(reply, "reply"),
-        {},
-      ],
-      [
-        "no p tag for the user",
-        sign(1, [["p", "d".repeat(64)]]),
-        routingFor(sign(1, [["p", "d".repeat(64)]]), "reply"),
-        {},
-      ],
-      ["kind differs", reply, routingFor(reply, "reply", { kind: 7 }), {}],
-      ["kind outside the category", reply, routingFor(reply, "reaction"), {}],
-    ];
-    for (const [name, event, routing, opts] of cases) {
-      it(name, async () => {
-        const d = deps([event], opts);
-        expect(await routeTap(routing, d)).toBe(NOTIFICATIONS_PATH);
-        expect(d.toasts).toEqual(["failed"]);
+    for (const routing of [
+      routingFor(reply, "dm"),
+      { ...routingFor(reply, "reply"), type: "test" as const },
+    ]) {
+      const { route, asked } = await deliver(routing, {
+        events: { [RELAY]: [reply] },
       });
+      expect(route).toEqual({ path: NOTIFICATIONS_PATH });
+      expect(asked).toEqual([]);
     }
   });
 });
 
-describe("tapTargetId", () => {
-  it("ignores malformed e tags", () => {
-    const ev = sign(7, [
-      ["e", noteId],
-      ["e", "not-hex"],
-      ["p", user],
-    ]);
-    expect(tapTargetId(ev, "reaction")).toBe(noteId);
-    expect(tapTargetId(ev, "unknown")).toBeUndefined();
-  });
-});
+describe("clickRoute", () => {
+  const base: NotificationClick = {
+    source: "warm",
+    account: user,
+    forActiveAccount: true,
+    type: "event",
+  };
+  const event = sign(1, [["p", user]]);
 
-describe("cold and warm taps", () => {
-  let store: MemoryRecordStore;
-  const tapId = "T".repeat(22);
-  const now = Math.floor(Date.now() / 1000);
-
-  beforeEach(() => {
-    store = new MemoryRecordStore();
-  });
-
-  it("removes the fragment first, takes the stored tap and routes it", async () => {
-    const reply = sign(1, [["p", user]]);
-    await store.setValue(tapKey(tapId), {
-      ...routingFor(reply, "reply", { tap: tapId }),
-      shownAt: now,
-    });
-    const order: string[] = [];
-    const d = deps([reply]);
-    const goto = d.goto;
-    d.goto = (p) => {
-      order.push("goto");
-      return goto(p);
-    };
-    const strip = vi.fn(() => {
-      order.push("strip");
-    });
-    const r = await handleColdTap(`#nostr-push-tap=${tapId}`, store, strip, d);
-    expect(r).toBe(notePath(reply.id));
-    expect(order).toEqual(["strip", "goto"]);
-    expect(await store.getValue(tapKey(tapId))).toBeUndefined();
-  });
-
-  it("no relays: fragment removed, ends on notifications", async () => {
-    const reply = sign(1, [["p", user]]);
-    await store.setValue(tapKey(tapId), {
-      ...routingFor(reply, "reply"),
-      shownAt: now,
-    });
-    const strip = vi.fn();
-    const d = deps([reply], { relays: [] });
+  it("a verified target of an account that is no longer active is not opened", () => {
     expect(
-      await handleColdTap(`#nostr-push-tap=${tapId}`, store, strip, d),
-    ).toBe(NOTIFICATIONS_PATH);
-    expect(strip).toHaveBeenCalledOnce();
-    expect(d.paths).toEqual([NOTIFICATIONS_PATH]);
+      clickRoute({
+        ...base,
+        forActiveAccount: false,
+        verified: { event, relay: RELAY },
+        target: { id: event.id, relation: "self" },
+      }),
+    ).toEqual({ path: NOTIFICATIONS_PATH, toast: "other-account" });
   });
 
-  it("unknown or expired tap id: notifications", async () => {
-    const strip = vi.fn();
-    const d = deps([]);
-    expect(
-      await handleColdTap(`#nostr-push-tap=${tapId}`, store, strip, d),
-    ).toBe(NOTIFICATIONS_PATH);
-    await store.setValue(tapKey(tapId), {
-      ...routingFor(sign(1, [["p", user]]), "reply"),
-      shownAt: now - 8 * 86400,
+  it("verified without a target (e.g. a zap without a note): notifications", () => {
+    expect(clickRoute({ ...base, verified: { event, relay: RELAY } })).toEqual({
+      path: NOTIFICATIONS_PATH,
     });
-    expect(
-      await handleColdTap(`#nostr-push-tap=${tapId}`, store, strip, d),
-    ).toBe(NOTIFICATIONS_PATH);
-    expect(strip).toHaveBeenCalledTimes(2);
   });
 
-  it("no tap id in the fragment: nothing happens", async () => {
-    const strip = vi.fn();
-    const d = deps([]);
-    expect(await handleColdTap("#cache", store, strip, d)).toBe(false);
-    expect(await handleColdTap("", store, strip, d)).toBe(false);
-    expect(strip).not.toHaveBeenCalled();
-    expect(d.paths).toEqual([]);
+  it("expired or missing tap record: notifications without a toast", () => {
+    expect(clickRoute({ ...base, failure: "expired" })).toEqual({
+      path: NOTIFICATIONS_PATH,
+    });
+    expect(clickRoute({ ...base, failure: "noRecord" })).toEqual({
+      path: NOTIFICATIONS_PATH,
+    });
   });
 
-  it("warm tap routes the message routing", async () => {
-    const reply = sign(1, [["p", user]]);
-    const routing = routingFor(reply, "mention", { tap: tapId });
-    const d = deps([reply]);
-    expect(await handleWarmTap(routing, d)).toBe(notePath(reply.id));
+  it("nevent carries no relay hint", () => {
+    const decoded = nip19.decode(notePath(noteId).slice(1));
+    expect(decoded.type).toBe("nevent");
+    expect(decoded.data).toMatchObject({ id: noteId, relays: [] });
   });
 });
 
 describe("tap relays: the account's configured read relays only", () => {
-  const ROUTE_RELAY = "wss://route-hint.example.net/";
-
   it("custom relay set: read relays of the setting", () => {
     expect(
       configuredReadRelays({
@@ -344,20 +265,20 @@ describe("tap relays: the account's configured read relays only", () => {
     expect(configuredReadRelays({ useRelaySet: "0", relays: [] })).toEqual([]);
   });
 
-  it("a route-derived relay outside the configured set is never asked nor accepted", async () => {
-    // The page was opened from a nevent with a relay hint: the app's current default
-    // relays include ROUTE_RELAY, the account's configuration does not.
-    const approved = configuredReadRelays({
-      useRelaySet: "1",
-      relays: [{ url: RELAY, read: true }],
-    });
-    expect(approved).not.toContain(ROUTE_RELAY);
-    const reply = sign(1, [["p", user]]);
-    const d = deps([reply], { relays: approved, from: ROUTE_RELAY });
-    expect(await routeTap(routingFor(reply, "reply"), d)).toBe(
-      NOTIFICATIONS_PATH,
-    );
-    expect(d.fetched).toEqual([[RELAY]]);
-    expect(d.toasts).toEqual(["failed"]);
+  it("waits for the relays to load, then gives up with []", async () => {
+    vi.useFakeTimers();
+    try {
+      let relays: string[] = [];
+      const waiting = waitReadRelays(() => relays, 1000, 100);
+      await vi.advanceTimersByTimeAsync(300);
+      relays = [RELAY];
+      await vi.advanceTimersByTimeAsync(100);
+      expect(await waiting).toEqual([RELAY]);
+      const empty = waitReadRelays(() => [], 1000, 100);
+      await vi.advanceTimersByTimeAsync(1100);
+      expect(await empty).toEqual([]);
+    } finally {
+      vi.useRealTimers();
+    }
   });
 });

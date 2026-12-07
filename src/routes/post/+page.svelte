@@ -20,7 +20,7 @@
   import { waitNostr } from "nip07-awaiter";
   import { STORAGE_KEYS } from "#lib/func/localStorageKeys.ts";
   import { filesUpload } from "#lib/func/upload.ts";
-  import { isNostrPushMessage } from "#lib/push/messages.ts";
+  import { isNostrPushMessage } from "@nostr-push/sw/messages";
 
   let tags: string[][] = [];
   let signPubkey: string | undefined = $state();

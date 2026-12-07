@@ -1,10 +1,23 @@
 /**
- * Test doubles for the push flows (used only by `*.test.ts`): an in-memory NIP-WP gateway
- * behind a fake `fetch`, a fake `PushManager` and a nostr-tools NIP-07 signer.
+ * Test doubles for the push code (used only by `*.test.ts`): an in-memory NIP-WP gateway
+ * behind a fake `fetch`, a fake `PushManager`, a nostr-tools NIP-07 signer and a push
+ * manager wired to them.
  */
-import type { Nip07Signer, Settings } from "@nostr-push/sdk";
+import type {
+  EventFetcher,
+  Nip07Signer,
+  NostrEvent,
+  RecordStore,
+  Settings,
+} from "@nostr-push/sdk";
+import {
+  createNostrPush,
+  type NostrPush,
+  type NostrPushCoreOptions,
+  type PushManagerLike,
+} from "@nostr-push/sdk/manager/core";
+import { verifyEvent } from "@nostr-push/sdk/verify";
 import { finalizeEvent, generateSecretKey, getPublicKey } from "nostr-tools";
-import type { PushManagerLike } from "./registration";
 
 const b64url = (bytes: Uint8Array): string =>
   btoa(String.fromCharCode(...bytes))
@@ -366,3 +379,68 @@ export class MemoryStorage {
     this.map.set(k, v);
   }
 }
+
+/** A fetcher that serves `events` per relay URL; `asked` records each query's relays. */
+export const fakeFetcher = (
+  events: Record<string, NostrEvent[]>,
+  asked: string[][] = [],
+): EventFetcher => ({
+  query: async function* (filter, relays) {
+    asked.push([...relays]);
+    for (const relay of relays) {
+      for (const event of events[relay] ?? []) {
+        if (!filter.ids || filter.ids.includes(event.id)) {
+          yield { event, relay };
+        }
+      }
+    }
+  },
+});
+
+/**
+ * A push manager on the fakes: no Web Locks, BroadcastChannel or window listeners, the
+ * Service Worker messages and the cold tap forwarded by the test.
+ */
+export const testPush = (
+  o: {
+    gw: FakeGateway;
+    pm: FakePushManager;
+    store: RecordStore;
+    signer?: Nip07Signer;
+    permission?: "default" | "granted" | "denied";
+    href?: string;
+  } & Partial<NostrPushCoreOptions>,
+): NostrPush => {
+  const { gw, pm, store, signer, permission = "granted", href, ...rest } = o;
+  const notification = {
+    permission,
+    requestPermission: async () => notification.permission,
+  };
+  return createNostrPush({
+    verifier: verifyEvent,
+    store,
+    signer,
+    listen: { serviceWorkerMessages: false, coldTap: false },
+    ...rest,
+    platform: {
+      support: () => "supported",
+      serviceWorker: {
+        ready: Promise.resolve({ pushManager: pm }),
+        addEventListener: () => {},
+        removeEventListener: () => {},
+      },
+      notification,
+      permissions: undefined,
+      locks: undefined,
+      broadcastChannel: undefined,
+      document: undefined,
+      window: undefined,
+      location: href ? { href } : undefined,
+      history: undefined,
+      webSocket: undefined,
+      fetch: gw.fetch,
+      now: () => Date.now(),
+      ...rest.platform,
+    },
+  });
+};

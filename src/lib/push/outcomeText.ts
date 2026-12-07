@@ -1,0 +1,78 @@
+/**
+ * i18n key (and parameters) for a failed push manager operation on the settings screen.
+ * Only SDK codes and NIP error codes reach the text, never gateway or signer free text.
+ */
+import { type FailOutcome, safeSummary } from "@nostr-push/sdk/manager/core";
+
+export interface OutcomeText {
+  key: string;
+  params?: Record<string, string>;
+}
+
+export const outcomeText = (o: FailOutcome): OutcomeText => {
+  switch (o.reason) {
+    case "unsupported":
+      return {
+        key:
+          o.detail === "installRequired"
+            ? "push.installRequired"
+            : "push.unsupported",
+      };
+    case "gatewayUnsupported":
+      return { key: "push.error.unsupportedGateway" };
+    case "needsUserGesture":
+      return { key: "push.error.tapAgain" };
+    case "permissionDenied":
+      return { key: "push.error.permission" };
+    case "noAccount":
+      return { key: "push.loginRequired" };
+    case "accountMismatch":
+      return { key: "push.error.account" };
+    case "signerUnavailable":
+      return {
+        key:
+          o.detail === "readOnlySigner"
+            ? "push.error.readOnlySigner"
+            : "push.error.signer",
+      };
+    case "needsRepair":
+      return { key: "push.attention" };
+    case "cancelled":
+      return {
+        key:
+          o.detail === "staleConsent"
+            ? "push.error.staleConsent"
+            : o.detail === "gatewayChanged"
+              ? "push.error.stale"
+              : "push.error.cancelled",
+      };
+    case "retryLater":
+      return { key: "push.error.retryLater" };
+    case "refused":
+      if (o.detail === "gatewayInUse") {
+        return { key: "push.gateway.inUse" };
+      }
+      if (o.detail === "notEnabled") {
+        return { key: "push.error.notEnabled" };
+      }
+      if (o.detail === "invalidGateway" || o.detail === "noGateway") {
+        return { key: "push.error.invalidGateway" };
+      }
+      if (o.action === "deleteStale") {
+        return { key: "push.error.limit" };
+      }
+      if (o.gateway) {
+        return {
+          key: "push.error.gateway",
+          params: {
+            status: String(o.gateway.status),
+            code: o.gateway.code ?? "",
+          },
+        };
+      }
+      break;
+    case "failed":
+      break;
+  }
+  return { key: "push.error.generic", params: { message: safeSummary(o) } };
+};
