@@ -321,6 +321,10 @@ const b64url = (buf: ArrayBuffer | null | undefined): string | undefined =>
         .replace(/=+$/, "")
     : undefined;
 
+/** Unpadded base64url of a base64 or base64url string (padded keys are valid too). */
+const canonicalB64url = (key: string): string =>
+  key.replace(/\+/g, "-").replace(/\//g, "_").replace(/=+$/, "");
+
 /**
  * `true` if the browser still holds `subscription` (same endpoint, same keys and, when
  * the browser reports it, the same VAPID key). Another tab's Disable may have removed it.
@@ -338,7 +342,7 @@ const stillSubscribed = async (
   return (
     b64url(now.getKey("p256dh")) === subscription.keys.p256dh &&
     b64url(now.getKey("auth")) === subscription.keys.auth &&
-    (key === undefined || key === vapidPublicKey)
+    (key === undefined || key === canonicalB64url(vapidPublicKey))
   );
 };
 

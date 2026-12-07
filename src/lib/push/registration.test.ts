@@ -1016,3 +1016,27 @@ describe("Repair is bound to the registered account (M4)", () => {
     expect(await c.store.listRecords()).toEqual([]);
   });
 });
+
+describe("padded VAPID key in the gateway metadata (M5)", () => {
+  it("Enable commits and a create-based Repair works", async () => {
+    c.gw.vapid = `${c.gw.vapid}=`; // a valid key with base64 padding
+    const { prefs: p, settings } = await enable();
+    expect(c.gw.calls.filter((k) => k === "POST /subscriptions")).toHaveLength(
+      1,
+    );
+    expect(settings.status).toBe("active");
+    expect(p).toMatchObject({
+      enabled: true,
+      endpoint: c.pm.subscription?.endpoint,
+    });
+    for (const r of await c.store.listRecords()) {
+      await c.store.deleteRecord(r.gateway, r.sub, r.to);
+    }
+    expect(await repair()).toBe("created");
+    expect(prefs()).toMatchObject({
+      enabled: true,
+      endpoint: c.pm.subscription?.endpoint,
+    });
+    expect(await current()).toHaveLength(1);
+  });
+});
