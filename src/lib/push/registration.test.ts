@@ -1,5 +1,6 @@
 import {
   MemoryRecordStore,
+  type Nip07Signer,
   NostrPushClient,
   NostrPushError,
   type RecordStore,
@@ -10,12 +11,16 @@ import {
   disablePush,
   editCategories,
   enablePush,
+  isPreparedFor,
+  prepareGateway,
   PushFlowError,
   type PushEnv,
   pushErrorText,
   readPushSettings,
+  repairPush,
   retireOthers,
   runStartupUpkeep,
+  safeError,
   sendTestPush,
 } from "./registration";
 import {
@@ -36,23 +41,40 @@ interface Ctx {
   signer: TestSigner;
   permission: string;
   now: number;
+  /** Calls of the app's (live) signer: start-up upkeep must make none. */
+  signerCalls: number;
+  pushManagerCalls: number;
   env: PushEnv;
 }
 
 let c: Ctx;
 
+const liveSigner: Nip07Signer = {
+  getPublicKey: () => {
+    c.signerCalls++;
+    return c.signer.getPublicKey();
+  },
+  signEvent: (t) => {
+    c.signerCalls++;
+    return c.signer.signEvent(t);
+  },
+};
+
 const makeEnv = (ctx: Omit<Ctx, "env">): PushEnv => ({
   store: ctx.store,
   storage: ctx.storage,
-  client: (gateway) =>
+  client: (gateway, signer) =>
     new NostrPushClient({
       gateway,
       store: ctx.store,
-      signer: ctx.signer,
+      signer: signer ?? liveSigner,
       fetch: ctx.gw.fetch,
       now: () => c.now,
     }),
-  pushManager: async () => ctx.pm,
+  pushManager: async () => {
+    c.pushManagerCalls++;
+    return ctx.pm;
+  },
   permission: () => c.permission,
   fetch: ctx.gw.fetch,
 });
@@ -66,24 +88,32 @@ beforeEach(() => {
     signer: testSigner(),
     permission: "granted",
     now: 1_800_000_000,
+    signerCalls: 0,
+    pushManagerCalls: 0,
   };
   c = { ...base, env: makeEnv(base) };
 });
 
-const enable = (categories?: string[]) =>
+const prepare = () => prepareGateway(c.env, c.gw.origin, c.signer.pubkey);
+
+const enable = async (categories?: string[]) =>
   enablePush(c.env, {
-    gateway: c.gw.origin,
+    prepared: await prepare(),
+    gatewayInput: c.gw.origin,
     account: c.signer.pubkey,
     ...(categories ? { categories } : {}),
     requestPermission: async () => c.permission,
   });
 
-const upkeep = (loggedOut = false) =>
-  runStartupUpkeep(c.env, {
-    currentPubkey: c.signer.pubkey,
-    sessionPubkey: () => (loggedOut ? undefined : c.signer.pubkey),
-    signerTimeoutMs: 50,
-  });
+/** Start-up upkeep: counts the live signer calls it makes (must be none). */
+const upkeep = async () => {
+  const before = c.signerCalls;
+  const r = await runStartupUpkeep(c.env, { currentPubkey: c.signer.pubkey });
+  expect(c.signerCalls).toBe(before);
+  return r;
+};
+
+const repair = () => repairPush(c.env, c.signer.pubkey);
 
 const prefs = (): PushPrefs => loadPushPrefs(c.storage);
 const current = async () =>
@@ -111,20 +141,85 @@ describe("enablePush", () => {
   it("is refused without notification permission", async () => {
     c.permission = "denied";
     await expect(enable()).rejects.toMatchObject({ reason: "permission" });
-    expect(c.gw.calls).toEqual([]);
+    expect(gatewayCalls()).toEqual([]);
     expect(prefs().enabled).toBe(false);
   });
 
-  it("is refused when the signer is another account", async () => {
+  it("Load refuses a signer of another account before touching PushManager", async () => {
     await expect(
-      enablePush(c.env, {
-        gateway: c.gw.origin,
-        account: testSigner().pubkey,
-        requestPermission: async () => "granted",
-      }),
-    ).rejects.toBeInstanceOf(PushFlowError);
+      prepareGateway(c.env, c.gw.origin, testSigner().pubkey),
+    ).rejects.toMatchObject({ reason: "account" });
+    expect(c.pushManagerCalls).toBe(0);
+    expect(c.pm.calls).toBe(0);
     expect(gatewayCalls()).toEqual([]);
     expect(prefs().enabled).toBe(false);
+  });
+
+  it("Enable reuses the loaded metadata (no fetch before subscribe)", async () => {
+    const prepared = await prepare();
+    c.gw.calls.length = 0;
+    let permissionAsked = 0;
+    await enablePush(c.env, {
+      prepared,
+      gatewayInput: `${c.gw.origin}/some/path`,
+      account: c.signer.pubkey,
+      requestPermission: async () => {
+        permissionAsked++;
+        return "granted";
+      },
+    });
+    expect(permissionAsked).toBe(1);
+    expect(c.gw.calls).toEqual(["POST /subscriptions"]);
+  });
+
+  it("URL edited after DM consent: Enable is refused, nothing changes", async () => {
+    const prepared = await prepare();
+    c.pm.calls = 0;
+    let permissionAsked = 0;
+    const attempt = (gatewayInput: string, account = c.signer.pubkey) =>
+      enablePush(c.env, {
+        prepared,
+        gatewayInput,
+        account,
+        categories: ["reply", "dm"],
+        requestPermission: async () => {
+          permissionAsked++;
+          return "granted";
+        },
+      });
+    expect(
+      isPreparedFor(
+        c.env,
+        prepared,
+        "https://gw-b.example.org",
+        c.signer.pubkey,
+      ),
+    ).toBe(false);
+    await expect(attempt("https://gw-b.example.org")).rejects.toMatchObject({
+      reason: "stale",
+    });
+    // another logged-in account than at Load
+    await expect(
+      attempt(c.gw.origin, testSigner().pubkey),
+    ).rejects.toMatchObject({ reason: "stale" });
+    expect(permissionAsked).toBe(0);
+    expect(c.pm.calls).toBe(0);
+    expect(gatewayCalls()).toEqual([]);
+    expect(prefs().enabled).toBe(false);
+  });
+
+  it("failed reload: no prepared gateway, Enable is refused", async () => {
+    c.gw.override("GET /.well-known", { status: 500 });
+    await expect(prepare()).rejects.toBeInstanceOf(NostrPushError);
+    await expect(
+      enablePush(c.env, {
+        prepared: undefined,
+        gatewayInput: c.gw.origin,
+        account: c.signer.pubkey,
+        requestPermission: async () => "granted",
+      }),
+    ).rejects.toMatchObject({ reason: "stale" });
+    expect(c.pm.calls).toBe(0);
   });
 
   it("adopts the stored settings on a 200 re-create", async () => {
@@ -154,15 +249,20 @@ describe("one current record per (gateway, account)", () => {
     // Storage cleared: the app creates again with a new endpoint.
     await c.pm.subscription!.unsubscribe();
     savePushPrefs(c.storage, { ...prefs(), sub: undefined });
+    expect((await upkeep()).outcome).toBe("needs-attention");
+    expect(await repair()).toBe("created");
     c.gw.override("DELETE", { status: 503 });
     const r = await upkeep();
-    expect(r.outcome).toBe("created");
+    expect(r.pendingDeletes).toBe(1);
+    expect(
+      (await c.store.listRecords()).find((x) => x.sub === first)?.retired,
+    ).toBe(true);
+    await upkeep();
     const recs = await c.store.listRecords();
     expect(recs.filter((x) => !x.retired).map((x) => x.sub)).toEqual([
       prefs().sub,
     ]);
-    expect(recs.find((x) => x.sub === first)?.retired).toBe(true);
-    expect(r.pendingDeletes).toBe(1);
+    expect(recs.find((x) => x.sub === first)).toBeUndefined();
   });
 
   it("retireOthers keeps other accounts and gateways", async () => {
@@ -187,7 +287,7 @@ describe("start-up upkeep", () => {
     await enable();
     const sub = prefs().sub!;
     c.gw.override("DELETE", "offline");
-    const off = await disablePush(c.env);
+    const off = await disablePush(c.env, c.signer.pubkey);
     expect(off.pendingDeletes).toBe(1);
     expect((await c.store.listRecords())[0]).toMatchObject({
       sub,
@@ -211,31 +311,47 @@ describe("start-up upkeep", () => {
     expect(c.pm.subscription?.endpoint).toBe(endpoint);
   });
 
-  it("skips another logged-in account and a logged-out signer", async () => {
+  it("skips another logged-in account", async () => {
     await enable();
     c.gw.calls.length = 0;
     const other = await runStartupUpkeep(c.env, {
       currentPubkey: testSigner().pubkey,
-      sessionPubkey: () => c.signer.pubkey,
     });
     expect(other.outcome).toBe("account-mismatch");
-    expect((await upkeep(true)).outcome).toBe("no-signer");
     expect(c.gw.calls).toEqual([]);
   });
 
-  it("skips when the signer does not answer in time", async () => {
+  it("remembered account without a live signer: bearer upkeep, no signer call", async () => {
     await enable();
-    c.signer.getPublicKey = () => new Promise(() => {});
-    expect((await upkeep()).outcome).toBe("no-signer");
+    // nostr-login restored no signer: any use of it would open the login screen.
+    c.signer.getPublicKey = () => {
+      throw new Error("login UI");
+    };
+    c.signer.signEvent = () => {
+      throw new Error("login UI");
+    };
+    c.signerCalls = 0;
+    expect((await upkeep()).outcome).toBe("reconciled");
+    c.now += 2 * DAY;
+    c.gw.calls.length = 0;
+    expect((await upkeep()).outcome).toBe("reconciled");
+    expect(gatewayCalls()).toEqual([
+      `POST /subscriptions/${prefs().sub}/renew`,
+    ]);
+    expect(c.signerCalls).toBe(0);
   });
 
-  it("enabled but no local record: creates with the local categories", async () => {
+  it("enabled but no local record: needs attention, then repair creates", async () => {
     await enable(["reply"]);
     for (const r of await c.store.listRecords()) {
       await c.store.deleteRecord(r.gateway, r.sub, r.to);
     }
-    const r = await upkeep();
-    expect(r.outcome).toBe("created");
+    c.gw.calls.length = 0;
+    expect((await upkeep()).outcome).toBe("needs-attention");
+    expect(prefs().attention).toBe("repair");
+    expect(gatewayCalls()).toEqual([]);
+    expect(await repair()).toBe("created");
+    expect(prefs().attention).toBeUndefined();
     expect(await current()).toHaveLength(1);
     // Same endpoint: the gateway answers 200 with the stored subscription.
     expect(prefs().categories).toEqual(["reply"]);
@@ -262,7 +378,7 @@ describe("start-up upkeep", () => {
     ["404", 404, "not_found"],
     ["401 invalid_token", 401, "invalid_token"],
   ] as const) {
-    it(`renew ${name}: re-creates in the foreground`, async () => {
+    it(`renew ${name}: needs attention, re-created by the foreground repair`, async () => {
       await enable();
       const old = prefs().sub!;
       c.gw.subs.delete(old);
@@ -273,8 +389,11 @@ describe("start-up upkeep", () => {
         { status, body: { error: code } },
         false,
       );
-      const r = await upkeep();
-      expect(r.outcome).toBe("created");
+      c.gw.calls.length = 0;
+      expect((await upkeep()).outcome).toBe("needs-attention");
+      expect(c.gw.calls.includes("POST /subscriptions")).toBe(false);
+      expect(await repair()).toBe("created");
+      await upkeep();
       expect(prefs().sub).not.toBe(old);
       expect((await current()).map((x) => x.sub)).toEqual([prefs().sub]);
       // the old record was retired and its delete answered 404 → gone locally
@@ -347,28 +466,29 @@ describe("start-up upkeep", () => {
     ).toMatchObject({ vapid_public_key: c.gw.vapid });
   });
 
-  it("replace 404: creates and retires the old record", async () => {
+  it("replace 404: needs attention; repair creates and retires the old record", async () => {
     await enable();
     const old = prefs().sub!;
     c.gw.subs.delete(old);
     const key = new Uint8Array(c.pm.subscription!.options.applicationServerKey);
     await c.pm.subscription!.unsubscribe();
     await c.pm.subscribe({ applicationServerKey: key });
-    const r = await upkeep();
-    expect(r.outcome).toBe("created");
+    expect((await upkeep()).outcome).toBe("needs-attention");
+    expect(await repair()).toBe("created");
     expect(prefs().sub).not.toBe(old);
     expect((await current()).map((x) => x.sub)).toEqual([prefs().sub]);
   });
 
-  it("replace 409 endpoint_exists: deletes the other id and retries once", async () => {
+  it("replace 409 endpoint_exists (other id needs NIP-98): attention, then repair", async () => {
     await enable();
     const sub = prefs().sub!;
     const key = new Uint8Array(c.pm.subscription!.options.applicationServerKey);
     await c.pm.subscription!.unsubscribe();
     await c.pm.subscribe({ applicationServerKey: key });
     const other = c.gw.seed(c.signer.pubkey, c.pm.subscription!.endpoint);
-    const r = await upkeep();
-    expect(r.outcome).toBe("replaced");
+    expect((await upkeep()).outcome).toBe("needs-attention");
+    expect(c.gw.subs.has(other.settings.id)).toBe(true);
+    expect(await repair()).toBe("replaced");
     expect(c.gw.calls).toContain(`DELETE /subscriptions/${other.settings.id}`);
     expect(c.gw.subs.has(other.settings.id)).toBe(false);
     expect(c.gw.subs.get(sub)!.endpoint).toBe(c.pm.subscription!.endpoint);
@@ -425,12 +545,17 @@ describe("disablePush", () => {
   it("deletes, unsubscribes and clears the local prefs", async () => {
     await enable();
     const sub = prefs().sub!;
-    const r = await disablePush(c.env);
+    const epoch = prefs().epoch ?? 0;
+    const r = await disablePush(c.env, c.signer.pubkey);
     expect(r.pendingDeletes).toBe(0);
     expect(c.gw.subs.has(sub)).toBe(false);
     expect(await c.store.listRecords()).toEqual([]);
     expect(c.pm.subscription).toBeNull();
-    expect(prefs()).toEqual({ enabled: false, gateway: c.gw.origin });
+    expect(prefs()).toEqual({
+      enabled: false,
+      gateway: c.gw.origin,
+      epoch: epoch + 1,
+    });
   });
 
   it("keeps the browser subscription while another account uses it", async () => {
@@ -443,7 +568,7 @@ describe("disablePush", () => {
       retired: false,
       createdAt: 1,
     });
-    await disablePush(c.env);
+    await disablePush(c.env, c.signer.pubkey);
     expect(c.pm.subscription).not.toBeNull();
   });
 
@@ -454,7 +579,7 @@ describe("disablePush", () => {
     c.signer.signEvent = async () => {
       throw new Error("must not sign");
     };
-    await disablePush(c.env);
+    await disablePush(c.env, testSigner().pubkey);
     expect(c.gw.subs.has(sub)).toBe(false);
   });
 });
@@ -467,9 +592,90 @@ describe("pushErrorText", () => {
     expect(pushErrorText(new NostrPushError(403, { error: "closed" }))).toEqual(
       { key: "push.error.gateway", params: { status: "403", code: "closed" } },
     );
-    expect(pushErrorText(new Error("x"))).toEqual({
+    expect(pushErrorText(new Error("secret body"))).toEqual({
       key: "push.error.generic",
-      params: { message: "x" },
+      params: { message: "Error" },
     });
+  });
+
+  it("logs and texts never carry bodies or messages", () => {
+    const e = new NostrPushError(400, {
+      error: "<script>",
+      detail: "echoed request",
+    } as never);
+    expect(safeError(e)).toBe("gateway 400");
+    expect(pushErrorText(e).params).toEqual({ status: "400", code: "" });
+    expect(safeError(new TypeError("token abc"))).toBe("TypeError");
+    expect(safeError({ token: "x" })).toBe("unknown");
+  });
+});
+
+describe("disable while another operation is in flight", () => {
+  const settle = async () => {
+    expect(prefs()).toMatchObject({ enabled: false });
+    expect(await current()).toEqual([]);
+    expect(c.gw.subs.size).toBe(0);
+    expect(c.pm.subscription).toBeNull();
+  };
+
+  it("Enable's create held at the gateway", async () => {
+    const prepared = await prepare();
+    const held = c.gw.hold("POST /subscriptions");
+    const enabling = enablePush(c.env, {
+      prepared,
+      gatewayInput: c.gw.origin,
+      account: c.signer.pubkey,
+      requestPermission: async () => "granted",
+    });
+    await held.reached;
+    const disabling = disablePush(c.env, c.signer.pubkey);
+    expect(prefs().enabled).toBe(false); // intent recorded before waiting
+    held.release();
+    await expect(enabling).rejects.toMatchObject({ reason: "cancelled" });
+    await disabling;
+    await settle();
+  });
+
+  it("start-up endpoint replacement held at the gateway", async () => {
+    await enable();
+    const key = new Uint8Array(c.pm.subscription!.options.applicationServerKey);
+    await c.pm.subscription!.unsubscribe();
+    await c.pm.subscribe({ applicationServerKey: key });
+    const held = c.gw.hold("PUT /subscriptions/");
+    const starting = upkeep();
+    await held.reached;
+    const disabling = disablePush(c.env, c.signer.pubkey);
+    held.release();
+    expect((await starting).outcome).toBe("disabled");
+    await disabling;
+    await settle();
+  });
+
+  it("repair's re-create held at the gateway", async () => {
+    await enable();
+    for (const r of await c.store.listRecords()) {
+      await c.store.deleteRecord(r.gateway, r.sub, r.to);
+    }
+    const held = c.gw.hold("POST /subscriptions");
+    const repairing = repair();
+    await held.reached;
+    const disabling = disablePush(c.env, c.signer.pubkey);
+    held.release();
+    await expect(repairing).rejects.toMatchObject({ reason: "cancelled" });
+    await disabling;
+    // The gateway's own copy (re-created at the same endpoint) is deleted too.
+    await settle();
+  });
+
+  it("a settings read finishing after disable does not restore prefs", async () => {
+    await enable();
+    const held = c.gw.hold("GET /subscriptions/");
+    const reading = readPushSettings(c.env, c.signer.pubkey);
+    await held.reached;
+    const disabling = disablePush(c.env, c.signer.pubkey);
+    held.release();
+    await expect(reading).rejects.toMatchObject({ reason: "cancelled" });
+    await disabling;
+    await settle();
   });
 });

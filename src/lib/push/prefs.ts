@@ -25,6 +25,13 @@ export interface PushPrefs {
   vapidPublicKey?: string;
   /** Last adopted categories (from the gateway's stored settings). */
   categories?: string[];
+  /**
+   * Bumped by every disable. An operation started under an older epoch never commits
+   * (shared by all tabs through localStorage).
+   */
+  epoch?: number;
+  /** Start-up upkeep needs a foreground action with the signer (re-create, NIP-98). */
+  attention?: "repair";
 }
 
 export const emptyPushPrefs = (): PushPrefs => ({ enabled: false });
@@ -63,6 +70,12 @@ export const loadPushPrefs = (storage: KeyValueStorage): PushPrefs => {
   }
   if (isStringArray(r.categories)) {
     prefs.categories = r.categories;
+  }
+  if (typeof r.epoch === "number" && Number.isInteger(r.epoch)) {
+    prefs.epoch = r.epoch;
+  }
+  if (r.attention === "repair") {
+    prefs.attention = "repair";
   }
   return prefs;
 };

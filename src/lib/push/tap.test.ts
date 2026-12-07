@@ -8,6 +8,7 @@ import {
 } from "nostr-tools";
 import { beforeEach, describe, expect, it, vi } from "vitest";
 import {
+  configuredReadRelays,
   handleColdTap,
   handleWarmTap,
   NOTIFICATIONS_PATH,
@@ -311,5 +312,55 @@ describe("cold and warm taps", () => {
     const d = deps([reply]);
     expect(await handleWarmTap(routing, store, d)).toBe(notePath(reply.id));
     expect(await store.getValue(tapKey(tapId))).toBeUndefined();
+  });
+});
+
+describe("tap relays: the account's configured read relays only", () => {
+  const ROUTE_RELAY = "wss://route-hint.example.net/";
+
+  it("custom relay set: read relays of the setting", () => {
+    expect(
+      configuredReadRelays({
+        useRelaySet: "1",
+        relays: [
+          { url: RELAY, read: true },
+          { url: "wss://write-only.example.com/", read: false },
+        ],
+      }),
+    ).toEqual([RELAY]);
+  });
+
+  it("kind:10002: unmarked and read relays, never write-only", () => {
+    const ev = {
+      kind: 10002,
+      tags: [
+        ["r", RELAY],
+        ["r", "wss://read.example.com/", "read"],
+        ["r", "wss://write.example.com/", "write"],
+        ["p", "x"],
+      ],
+    };
+    expect(configuredReadRelays({ useRelaySet: "0", relays: [] }, ev)).toEqual([
+      RELAY,
+      "wss://read.example.com/",
+    ]);
+    expect(configuredReadRelays({ useRelaySet: "0", relays: [] })).toEqual([]);
+  });
+
+  it("a route-derived relay outside the configured set is never asked nor accepted", async () => {
+    // The page was opened from a nevent with a relay hint: the app's current default
+    // relays include ROUTE_RELAY, the account's configuration does not.
+    const approved = configuredReadRelays({
+      useRelaySet: "1",
+      relays: [{ url: RELAY, read: true }],
+    });
+    expect(approved).not.toContain(ROUTE_RELAY);
+    const reply = sign(1, [["p", user]]);
+    const d = deps([reply], { relays: approved, from: ROUTE_RELAY });
+    expect(await routeTap(routingFor(reply, "reply"), d)).toBe(
+      NOTIFICATIONS_PATH,
+    );
+    expect(d.fetched).toEqual([[RELAY]]);
+    expect(d.toasts).toEqual(["failed"]);
   });
 });

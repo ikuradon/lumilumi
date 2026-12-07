@@ -77,6 +77,10 @@
   import LoginUserContacts from "#lib/components/renderSnippets/nostr/LoginUserContacts.svelte";
   import { saveLocalStorage } from "#lib/func/storage.ts";
   import { isNostrPushMessage } from "#lib/push/messages.ts";
+  import {
+    markNostrLoginReady,
+    trackNostrLoginAuth,
+  } from "#lib/push/signerState.ts";
 
   // プロパティ定義
   let { data, children }: { 
@@ -254,6 +258,8 @@
   // マウント時の初期化処理
   onMount(() => {
     document.addEventListener("nlAuth", handleNlAuth);
+    // プッシュ通知: nostr-login が実際に認証した署名者を記録（init より前に登録）
+    document.addEventListener("nlAuth", trackNostrLoginAuth);
     navigator.serviceWorker?.addEventListener("message", handleSwMessage);
 
     // 非同期初期化処理
@@ -312,7 +318,10 @@
             console.log("Nostr Login initialization error:", error);
           }
 
-          // プッシュ通知の起動時処理（購読の更新・照合）。署名者が使える状態になってから実行
+          // プッシュ通知: nostr-login の準備完了を通知（設定画面は署名者の利用をこれまで待つ）
+          markNostrLoginReady();
+
+          // プッシュ通知の起動時処理（bearer のみ、署名者は使わない）
           if (nostrLoginInitialized) {
             import("#lib/push/browser.ts")
               .then((m) => m.startPushUpkeep())
@@ -325,6 +334,7 @@
     // クリーンアップ関数を返す
     return () => {
       document.removeEventListener("nlAuth", handleNlAuth);
+      document.removeEventListener("nlAuth", trackNostrLoginAuth);
       navigator.serviceWorker?.removeEventListener("message", handleSwMessage);
     };
   });

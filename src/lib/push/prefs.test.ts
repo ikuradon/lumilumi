@@ -36,6 +36,8 @@ describe("local prefs", () => {
       endpoint: "https://push.example.net/1",
       vapidPublicKey: "key",
       categories: ["reply", "dm"],
+      epoch: 2,
+      attention: "repair" as const,
     };
     savePushPrefs(s, p);
     expect(loadPushPrefs(s)).toEqual(p);

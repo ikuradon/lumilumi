@@ -66,6 +66,27 @@ export class FakeGateway {
     this.#overrides.push({ match, handler, once });
   }
 
+  readonly #holds: { match: string; gate: Promise<void> }[] = [];
+
+  /**
+   * Holds the next request starting with `match` until `release()`; `reached` resolves
+   * when that request has arrived.
+   */
+  hold(match: string): { reached: Promise<void>; release: () => void } {
+    let release = () => {};
+    let arrived = () => {};
+    const gate = new Promise<void>((r) => (release = r));
+    const reached = new Promise<void>((r) => (arrived = r));
+    this.#holds.push({
+      match,
+      gate: gate.then(() => undefined),
+    });
+    this.#arrivals.set(match, arrived);
+    return { reached, release };
+  }
+
+  readonly #arrivals = new Map<string, () => void>();
+
   /** Adds a subscription as if created earlier (for example by another device). */
   seed(
     pubkey: string,
@@ -148,6 +169,13 @@ export class FakeGateway {
       typeof init?.body === "string" ? JSON.parse(init.body) : undefined;
     this.calls.push(key);
     this.bodies.push(body);
+    const h = this.#holds.findIndex((x) => key.startsWith(x.match));
+    if (h >= 0) {
+      const { match, gate } = this.#holds[h];
+      this.#holds.splice(h, 1);
+      this.#arrivals.get(match)?.();
+      await gate;
+    }
     const i = this.#overrides.findIndex((o) => key.startsWith(o.match));
     if (i >= 0) {
       const o = this.#overrides[i];
@@ -290,11 +318,15 @@ export class FakePushSubscription {
 
 export class FakePushManager implements PushManagerLike {
   subscription: FakePushSubscription | null = null;
+  /** Calls of `getSubscription` and `subscribe`. */
+  calls = 0;
   #n = 0;
   async getSubscription() {
+    this.calls++;
     return this.subscription;
   }
   async subscribe(opts: { applicationServerKey: Uint8Array<ArrayBuffer> }) {
+    this.calls++;
     this.subscription = new FakePushSubscription(
       `https://push.example.net/send/${++this.#n}`,
       opts.applicationServerKey,

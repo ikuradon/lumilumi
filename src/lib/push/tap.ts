@@ -14,6 +14,7 @@ import {
   tapIdFromHash,
 } from "@nostr-push/sdk";
 import { nip19 } from "nostr-tools";
+import { safeError } from "./registration";
 
 export type TapRouting = Omit<StoredTap, "shownAt">;
 
@@ -24,7 +25,7 @@ export type TapToast = "other-account" | "failed";
 export interface TapDeps {
   /** The logged-in account (`lumiSetting.value.pubkey`). */
   currentPubkey: () => string;
-  /** The user's read relays, once known (empty after a timeout). */
+  /** The account's configured read relays (`configuredReadRelays`; empty after a timeout). */
   readRelays: () => Promise<string[]>;
   /** Fetches an event by id from these relays, with the relay it came from. */
   fetchEvent: (
@@ -33,8 +34,38 @@ export interface TapDeps {
   ) => Promise<{ event: NostrEvent; from: string } | undefined>;
   goto: (path: string) => unknown;
   toast: (kind: TapToast) => void;
-  log?: (message: string, detail?: unknown) => void;
+  /** Gets an operation name and a safe summary only. */
+  log?: (message: string, detail?: string) => void;
 }
+
+/**
+ * The read relays the account configured, the only relays a tapped event is fetched from
+ * and accepted from: the custom relay list when `useRelaySet` is not `"0"`, otherwise the
+ * account's kind:10002 (`r` tags without a marker or marked `read`). Relays taken from the
+ * current URL (nevent/nprofile hints) or used for discovery are never included.
+ */
+export const configuredReadRelays = (
+  setting: {
+    useRelaySet?: string;
+    relays?: readonly { url: string; read?: boolean }[];
+  },
+  kind10002?: { kind: number; tags: string[][] },
+): string[] => {
+  const urls =
+    setting.useRelaySet !== "0"
+      ? (setting.relays ?? []).filter((r) => r.read).map((r) => r.url)
+      : kind10002?.kind === 10002
+        ? kind10002.tags
+            .filter(
+              (t) =>
+                t[0] === "r" &&
+                typeof t[1] === "string" &&
+                (t[2] === undefined || t[2] === "read"),
+            )
+            .map((t) => t[1])
+        : [];
+  return [...new Set(urls.filter((u) => /^wss?:\/\//.test(u)))];
+};
 
 const lastETag = (event: NostrEvent): string | undefined => {
   const tags = event.tags.filter(
@@ -104,7 +135,7 @@ export const routeTap = async (
   try {
     fetched = await deps.fetchEvent(routing.id, relays);
   } catch (e) {
-    deps.log?.("push: tapped event fetch failed", e);
+    deps.log?.("push: tapped event fetch failed", safeError(e));
     fetched = undefined;
   }
   if (!fetched) {
@@ -145,7 +176,7 @@ export const handleColdTap = async (
   try {
     tap = await takeNotificationTap(store, id);
   } catch (e) {
-    deps.log?.("push: tap record unavailable", e);
+    deps.log?.("push: tap record unavailable", safeError(e));
   }
   if (!tap) {
     await deps.goto(NOTIFICATIONS_PATH);
@@ -164,7 +195,7 @@ export const handleWarmTap = async (
     try {
       await takeNotificationTap(store, routing.tap);
     } catch (e) {
-      deps.log?.("push: tap record cleanup failed", e);
+      deps.log?.("push: tap record cleanup failed", safeError(e));
     }
   }
   return routeTap(routing, deps);

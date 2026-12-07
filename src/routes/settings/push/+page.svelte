@@ -15,19 +15,28 @@
     disablePush,
     editCategories,
     enablePush,
+    isPreparedFor,
+    prepareGateway,
     pushErrorText,
     readPushSettings,
+    repairPush,
+    safeError,
     sendTestPush,
+    type PreparedGateway,
     type PushEnv,
   } from "#lib/push/registration.ts";
+  import { signerLiveFor } from "#lib/push/signerState.ts";
 
-  let env: PushEnv | undefined;
+  let env: PushEnv | undefined = $state.raw();
   let ready = $state(false);
   let supported = $state(true);
   let busy = $state(false);
   let prefs: PushPrefs = $state({ enabled: false });
   let gatewayInput = $state("");
-  let meta: GatewayMetadata | undefined = $state();
+  /** Metadata of the enabled gateway (read without signing). */
+  let enabledMeta: GatewayMetadata | undefined = $state.raw();
+  /** The gateway confirmed with Load (for Enable); dropped when the URL changes. */
+  let prepared: PreparedGateway | undefined = $state.raw();
   let settings: Settings | undefined = $state();
   let selected: string[] = $state([]);
   let dmConsentOpen = $state(false);
@@ -41,6 +50,12 @@
     prefs.enabled && !!prefs.account && prefs.account !== account,
   );
   let enabledHere = $derived(prefs.enabled && prefs.account === account);
+  let preparedHere = $derived(
+    !!env && isPreparedFor(env, prepared, gatewayInput, account),
+  );
+  let meta = $derived(
+    enabledHere ? enabledMeta : preparedHere ? prepared?.meta : undefined,
+  );
   let categories = $derived(
     meta ? publicCategories(meta.preferences.categories) : [],
   );
@@ -55,7 +70,7 @@
     try {
       await fn();
     } catch (e) {
-      console.warn("push settings", e);
+      console.warn(`push settings: ${safeError(e)}`);
       error = pushErrorText(e);
     } finally {
       busy = false;
@@ -64,6 +79,13 @@
 
   const reloadPrefs = () => {
     prefs = loadPushPrefs(localStorage);
+  };
+
+  /** Forget the loaded gateway, its selection and a pending DM consent. */
+  const invalidate = () => {
+    prepared = undefined;
+    dmConsentOpen = false;
+    selected = enabledHere ? selected : [];
   };
 
   onMount(async () => {
@@ -81,26 +103,33 @@
     ready = true;
     if (enabledHere && prefs.gateway) {
       const gateway = prefs.gateway;
+      const e = env;
       await run(async () => {
-        const e = env as PushEnv;
-        meta = await e.client(gateway).metadata(true);
-        settings = await readPushSettings(e, account);
-        selected = [...settings.preferences.categories];
-        reloadPrefs();
+        enabledMeta = await e.client(gateway).metadata(true);
+        // Sign the NIP-98 read only with a signer nostr-login already authenticated
+        // (never a login prompt); otherwise the local copy is shown.
+        if (await signerLiveFor(account)) {
+          settings = await readPushSettings(e, account);
+          selected = [...settings.preferences.categories];
+          reloadPrefs();
+        }
       });
     }
   });
 
-  const loadGateway = () =>
-    run(async () => {
-      const client = (env as PushEnv).client(gatewayInput.trim());
-      meta = await client.metadata(true);
-      gatewayInput = client.origin;
-      const advertised = meta.preferences.categories;
+  const loadGateway = () => {
+    invalidate();
+    return run(async () => {
+      await signerLiveFor(account); // wait for nostr-login (window.nostr) first
+      const p = await prepareGateway(env as PushEnv, gatewayInput, account);
+      gatewayInput = p.origin;
+      prepared = p;
+      const advertised = p.meta.preferences.categories;
       selected = prefs.categories
         ? advertisedOnly(prefs.categories, advertised)
         : publicCategories(advertised);
     });
+  };
 
   const applyCategories = (next: string[]) => {
     if (!enabledHere) {
@@ -108,6 +137,7 @@
       return;
     }
     return run(async () => {
+      await signerLiveFor(account);
       settings = await editCategories(env as PushEnv, account, next);
       selected = [...settings.preferences.categories];
       reloadPrefs();
@@ -134,13 +164,13 @@
   const enable = () =>
     run(async () => {
       const result = await enablePush(env as PushEnv, {
-        gateway: gatewayInput,
+        prepared,
+        gatewayInput,
         account,
-        categories: meta
-          ? advertisedOnly(selected, meta.preferences.categories)
-          : selected,
+        categories: selected,
         requestPermission: () => Notification.requestPermission(),
       });
+      enabledMeta = prepared?.meta;
       prefs = result.prefs;
       settings = result.settings;
       selected = [...result.settings.preferences.categories];
@@ -149,10 +179,21 @@
 
   const disable = () =>
     run(async () => {
-      await disablePush(env as PushEnv);
+      try {
+        await disablePush(env as PushEnv, account);
+      } finally {
+        reloadPrefs();
+        settings = undefined;
+        prepared = undefined;
+        permission = Notification.permission;
+      }
+    });
+
+  const repair = () =>
+    run(async () => {
+      await signerLiveFor(account);
+      await repairPush(env as PushEnv, account);
       reloadPrefs();
-      settings = undefined;
-      permission = Notification.permission;
     });
 
   const test = () =>
@@ -184,6 +225,16 @@
         {#if enabledHere && permission !== "granted"}
           <p class="text-red-500">{$_("push.permissionNeeded")}</p>
         {/if}
+        {#if enabledHere && prefs.attention === "repair"}
+          <div class="flex flex-col gap-2">
+            <p class="text-red-500">{$_("push.attention")}</p>
+            <button
+              class="h-8 px-2 w-fit rounded-md bg-magnum-600 font-medium text-magnum-100 hover:opacity-75 active:opacity-50 disabled:opacity-25"
+              disabled={busy}
+              onclick={repair}>{$_("push.repair")}</button
+            >
+          </div>
+        {/if}
 
         <!-- ゲートウェイ URL（手入力、オリジンに正規化） -->
         <div class="flex flex-col gap-1">
@@ -197,6 +248,7 @@
               class="h-8 flex-1 min-w-48 rounded-md px-2 border border-magnum-500 bg-transparent disabled:opacity-50"
               placeholder="https://push.example.com"
               bind:value={gatewayInput}
+              oninput={invalidate}
               disabled={busy || prefs.enabled}
             />
             <button
@@ -296,7 +348,7 @@
               onclick={disable}>{$_("push.disable")}</button
             >
           </div>
-        {:else if meta}
+        {:else if preparedHere}
           <button
             class="h-8 px-2 w-fit rounded-md bg-magnum-600 font-medium text-magnum-100 hover:opacity-75 active:opacity-50 disabled:opacity-25"
             disabled={busy || dmConsentOpen}

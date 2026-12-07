@@ -574,7 +574,9 @@
       "account": "The signer's account differs from the logged-in account.",
       "notEnabled": "Notifications are not on.",
       "unsupportedGateway": "This gateway uses an unsupported protocol version.",
-      "gateway": "The gateway answered {status} {code}"
+      "gateway": "The gateway answered {status} {code}",
+      "stale": "Load the gateway again before turning notifications on.",
+      "cancelled": "Notifications were turned off while this was in progress."
     },
     "tap": {
       "title": "Notification",
@@ -602,6 +604,8 @@
       "expiringBody": "Notifications on this device are being renewed. If this keeps appearing, open the app.",
       "testTitle": "Test notification",
       "testBody": "Notifications are working."
-    }
+    },
+    "attention": "Notifications on this device need to be repaired with your signer (the subscription could not be renewed automatically).",
+    "repair": "Repair notifications"
   }
 }

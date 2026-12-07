@@ -1,11 +1,18 @@
 /**
- * nostr-push registration flows for lumilumi: enable, disable, category edits and the
- * start-up upkeep. Every browser and app dependency is injected (see `PushEnv`), so the
- * flows run in unit tests with a `MemoryRecordStore` and a fake gateway.
+ * nostr-push registration flows for lumilumi: enable, disable, category edits, the
+ * start-up upkeep and its foreground repair. Every browser and app dependency is injected
+ * (see `PushEnv`), so the flows run in unit tests with a `MemoryRecordStore` and a fake
+ * gateway.
+ *
+ * Concurrency: every flow that changes the registration runs under one shared lock
+ * (`PushEnv.lock`, Web Locks across tabs in the browser). Disable records its intent
+ * (`enabled: false`, `epoch + 1`) before it waits for the lock; an operation that started
+ * under an older epoch never commits its prefs and retires what it created.
  */
 import {
   type CreateResult,
   type GatewayMetadata,
+  type Nip07Signer,
   type NostrPushClient,
   NostrPushError,
   type PushSubscriptionJson,
@@ -19,7 +26,6 @@ import {
   adoptSettings,
   advertisedOnly,
   categoryChange,
-  emptyPushPrefs,
   type KeyValueStorage,
   loadPushPrefs,
   type PushPrefs,
@@ -44,22 +50,48 @@ export type PushClient = Pick<
 
 export type PushManagerLike = Parameters<typeof subscribeWithKey>[0];
 
+/** Runs `fn` exclusively (one registration change at a time). */
+export type PushLock = <T>(fn: () => Promise<T>) => Promise<T>;
+
+/** An in-process lock (FIFO). */
+export const localLock = (): PushLock => {
+  let tail: Promise<unknown> = Promise.resolve();
+  return <T>(fn: () => Promise<T>): Promise<T> => {
+    const run = tail.then(fn, fn);
+    tail = run.then(
+      () => undefined,
+      () => undefined,
+    );
+    return run;
+  };
+};
+
 export interface PushEnv {
   store: RecordStore;
   storage: KeyValueStorage;
-  /** A client for a gateway (signer = the app's NIP-07 signer). */
-  client: (gateway: string) => PushClient;
+  /**
+   * A client for a gateway. Without `signer`: the app's NIP-07 signer (may prompt). With
+   * `signer`: that signer (start-up upkeep passes a prompt-free one).
+   */
+  client: (gateway: string, signer?: Nip07Signer) => PushClient;
   /** The Service Worker's push manager (rejects when no worker becomes ready in time). */
   pushManager: () => Promise<PushManagerLike>;
   /** `Notification.permission`, or `"unsupported"`. */
   permission: () => string;
+  /** Shared mutation lock (default: one in-process lock for all envs). */
+  lock?: PushLock;
   fetch?: typeof fetch;
-  log?: (message: string, error?: unknown) => void;
+  /** Gets only an operation name and a safe error summary (`safeError`). */
+  log?: (message: string, error?: string) => void;
 }
+
+const sharedLocalLock = localLock();
+const lockOf = (env: PushEnv): PushLock => env.lock ?? sharedLocalLock;
 
 /** A flow refused for a reason the settings screen explains. */
 export class PushFlowError extends Error {
-  readonly reason: "permission" | "account" | "not-enabled";
+  readonly reason:
+    "permission" | "account" | "not-enabled" | "stale" | "cancelled";
   constructor(reason: PushFlowError["reason"]) {
     super(`push: ${reason}`);
     this.name = "PushFlowError";
@@ -67,10 +99,48 @@ export class PushFlowError extends Error {
   }
 }
 
+/** Thrown by the start-up signer: the step needs the user's signer (foreground). */
+export class NeedsSignerError extends Error {
+  constructor() {
+    super("push: signer needed");
+    this.name = "NeedsSignerError";
+  }
+}
+
+/**
+ * A signer for start-up upkeep: it knows the registered account (records are keyed by it)
+ * but never signs, so nothing can open signer or login UI.
+ */
+export const promptFreeSigner = (account: string): Nip07Signer => ({
+  getPublicKey: async () => account,
+  signEvent: async () => {
+    throw new NeedsSignerError();
+  },
+});
+
 const FLOW_ERROR_KEYS: Record<PushFlowError["reason"], string> = {
   permission: "push.error.permission",
   account: "push.error.account",
   "not-enabled": "push.error.notEnabled",
+  stale: "push.error.stale",
+  cancelled: "push.error.cancelled",
+};
+
+const safeCode = (code: string | undefined): string =>
+  code && /^[a-z0-9_]{1,40}$/.test(code) ? code : "";
+
+/** Operation-safe error summary for logs: never bodies, messages or objects. */
+export const safeError = (e: unknown): string => {
+  if (e instanceof NostrPushError) {
+    return `gateway ${e.status} ${safeCode(e.code)}`.trim();
+  }
+  if (e instanceof PushFlowError) {
+    return e.reason;
+  }
+  if (e instanceof Error) {
+    return /^[A-Za-z]{1,40}$/.test(e.name) ? e.name : "Error";
+  }
+  return "unknown";
 };
 
 /** i18n key and parameters for an error shown on the settings screen. */
@@ -86,13 +156,10 @@ export const pushErrorText = (
   if (e instanceof NostrPushError) {
     return {
       key: "push.error.gateway",
-      params: { status: String(e.status), code: e.code ?? "" },
+      params: { status: String(e.status), code: safeCode(e.code) },
     };
   }
-  return {
-    key: "push.error.generic",
-    params: { message: e instanceof Error ? e.message : String(e) },
-  };
+  return { key: "push.error.generic", params: { message: safeError(e) } };
 };
 
 /** Resolves `p`, or rejects after `ms`. */
@@ -115,6 +182,26 @@ const isPushError = (e: unknown, status: number, code?: string): boolean =>
   e instanceof NostrPushError &&
   e.status === status &&
   (code === undefined || e.code === code);
+
+const epochOf = (prefs: PushPrefs): number => prefs.epoch ?? 0;
+
+/**
+ * Saves `next` only if no disable happened since the operation started (same epoch) and,
+ * unless `requireEnabled` is false, notifications are still on.
+ */
+const commit = (
+  env: PushEnv,
+  epoch: number,
+  next: PushPrefs,
+  requireEnabled = true,
+): boolean => {
+  const cur = loadPushPrefs(env.storage);
+  if (epochOf(cur) !== epoch || (requireEnabled && !cur.enabled)) {
+    return false;
+  }
+  savePushPrefs(env.storage, { ...next, epoch });
+  return true;
+};
 
 /**
  * Invariant: at most one non-retired record per (gateway api, account). Every other one is
@@ -141,20 +228,22 @@ export const retireOthers = async (
   return n;
 };
 
-/** Retires the record of `sub` for `account` (any gateway). */
-const retireSub = async (
+/** Retires every current record of these accounts (any gateway). */
+const retireAccounts = async (
   store: RecordStore,
-  sub: string,
-  account: string,
+  accounts: ReadonlySet<string>,
 ): Promise<void> => {
   for (const r of await store.listRecords()) {
-    if (r.sub === sub && r.to === account && !r.retired) {
+    if (!r.retired && accounts.has(r.to)) {
       await store.putRecord({ ...r, retired: true });
     }
   }
 };
 
-/** Create (or re-create), retire older records and adopt the gateway's stored settings. */
+/**
+ * Create (or re-create), retire older records and adopt the gateway's stored settings.
+ * If a disable happened meanwhile, the new registration is retired and nothing is saved.
+ */
 const createAndAdopt = async (
   env: PushEnv,
   client: PushClient,
@@ -162,7 +251,9 @@ const createAndAdopt = async (
   account: string,
   subscription: PushSubscriptionJson,
   meta: GatewayMetadata,
+  requireEnabled = true,
 ): Promise<{ prefs: PushPrefs; result: CreateResult }> => {
+  const epoch = epochOf(prefs);
   const categories = prefs.categories
     ? advertisedOnly(prefs.categories, meta.preferences.categories)
     : undefined;
@@ -179,15 +270,11 @@ const createAndAdopt = async (
         }
       : {}),
   });
-  await retireOthers(
-    env.store,
-    await client.api(),
-    account,
-    result.settings.id,
-  );
+  const api = await client.api();
+  const { attention: _done, ...rest } = prefs;
   const next = adoptSettings(
     {
-      ...prefs,
+      ...rest,
       gateway: client.origin,
       account,
       endpoint: subscription.endpoint,
@@ -195,13 +282,18 @@ const createAndAdopt = async (
     },
     result.settings,
   );
-  savePushPrefs(env.storage, next);
+  if (!commit(env, epoch, next, requireEnabled)) {
+    await retireAccounts(env.store, new Set([account]));
+    throw new PushFlowError("cancelled");
+  }
+  await retireOthers(env.store, api, account, result.settings.id);
   return { prefs: next, result };
 };
 
 /**
- * Move the current subscription to a new endpoint (`PUT /endpoint`). `404` → create (the old
- * record is retired); `409 endpoint_exists` → delete the other id and retry once.
+ * Move the current subscription to a new endpoint (`PUT /endpoint`, bearer). `404` or
+ * `401 invalid_token` → create (foreground only; the old record is retired);
+ * `409 endpoint_exists` → delete the other id and retry once.
  */
 const replaceOrCreate = async (
   env: PushEnv,
@@ -210,21 +302,30 @@ const replaceOrCreate = async (
   account: string,
   subscription: PushSubscriptionJson,
   meta: GatewayMetadata,
-): Promise<"replaced" | "created"> => {
+  canSign: boolean,
+): Promise<UpkeepOutcome> => {
   const sub = prefs.sub as string;
   for (let attempt = 0; ; attempt++) {
     try {
       await client.replaceEndpoint(sub, subscription, {
         vapidPublicKey: meta.vapid_public_key,
       });
-      savePushPrefs(env.storage, {
-        ...prefs,
-        endpoint: subscription.endpoint,
-        vapidPublicKey: meta.vapid_public_key,
-      });
+      const { attention: _done, ...rest } = prefs;
+      if (
+        !commit(env, epochOf(prefs), {
+          ...rest,
+          endpoint: subscription.endpoint,
+          vapidPublicKey: meta.vapid_public_key,
+        })
+      ) {
+        throw new PushFlowError("cancelled");
+      }
       return "replaced";
     } catch (e) {
       if (isPushError(e, 404) || isPushError(e, 401, "invalid_token")) {
+        if (!canSign) {
+          throw new NeedsSignerError();
+        }
         await createAndAdopt(env, client, prefs, account, subscription, meta);
         return "created";
       }
@@ -235,6 +336,7 @@ const replaceOrCreate = async (
         typeof other === "string" &&
         other !== sub
       ) {
+        // Bearer if we hold its record; otherwise NIP-98 (start-up: NeedsSignerError).
         await client.remove(other);
         continue;
       }
@@ -246,8 +348,63 @@ const replaceOrCreate = async (
 // ---------------------------------------------------------------------------
 // Settings screen flows (foreground, after a user action)
 
+/** A gateway confirmed with Load: metadata, account and push manager for Enable. */
+export interface PreparedGateway {
+  origin: string;
+  account: string;
+  client: PushClient;
+  meta: GatewayMetadata;
+  pushManager: PushManagerLike;
+}
+
+/** Gateway origin of a URL typed by hand, or `undefined` if it is not usable. */
+export const gatewayOriginOf = (
+  env: PushEnv,
+  input: string,
+): string | undefined => {
+  try {
+    return env.client(input.trim()).origin;
+  } catch {
+    return undefined;
+  }
+};
+
+/**
+ * Load: metadata, then the signer must be the logged-in account (before PushManager is
+ * touched), then the Service Worker's push manager (so Enable does no network or waiting
+ * before `subscribe`).
+ */
+export const prepareGateway = async (
+  env: PushEnv,
+  input: string,
+  account: string,
+): Promise<PreparedGateway> => {
+  const client = env.client(input.trim());
+  const meta = await client.metadata(true);
+  if ((await client.pubkey()) !== account) {
+    throw new PushFlowError("account");
+  }
+  const pushManager = await env.pushManager();
+  return { origin: client.origin, account, client, meta, pushManager };
+};
+
+/** `true` if `prepared` still matches the URL field and the logged-in account. */
+export const isPreparedFor = (
+  env: PushEnv,
+  prepared: PreparedGateway | undefined,
+  input: string,
+  account: string,
+): prepared is PreparedGateway =>
+  !!prepared &&
+  !!account &&
+  prepared.account === account &&
+  gatewayOriginOf(env, input) === prepared.origin;
+
 export interface EnableInput {
-  gateway: string;
+  /** The gateway confirmed with Load. */
+  prepared: PreparedGateway | undefined;
+  /** The URL field now (must still be the loaded gateway). */
+  gatewayInput: string;
   /** The logged-in account (`lumiSetting.value.pubkey`). */
   account: string;
   categories?: string[];
@@ -255,69 +412,87 @@ export interface EnableInput {
 }
 
 /**
- * Enable on a user tap (GUIDE §4 order): permission → push subscription → create. The
- * signer must be the logged-in account (records are keyed by the signer's pubkey).
+ * Enable on a user tap (GUIDE §4 order): permission → push subscription → create, with the
+ * client, metadata and push manager prepared by Load (nothing fetched before `subscribe`).
  */
 export const enablePush = async (
   env: PushEnv,
   input: EnableInput,
 ): Promise<{ prefs: PushPrefs; settings: Settings }> => {
+  const { prepared } = input;
+  if (!isPreparedFor(env, prepared, input.gatewayInput, input.account)) {
+    throw new PushFlowError("stale");
+  }
+  const epoch = epochOf(loadPushPrefs(env.storage));
   if ((await input.requestPermission()) !== "granted") {
     throw new PushFlowError("permission");
   }
-  const client = env.client(input.gateway);
-  const meta = await client.metadata();
-  const pm = await env.pushManager();
-  const { subscription } = await subscribeWithKey(pm, meta.vapid_public_key);
-  if ((await client.pubkey()) !== input.account) {
-    throw new PushFlowError("account");
-  }
-  const base: PushPrefs = {
-    ...emptyPushPrefs(),
-    enabled: true,
-    gateway: client.origin,
-    account: input.account,
-    ...(input.categories ? { categories: input.categories } : {}),
-  };
-  const { prefs, result } = await createAndAdopt(
-    env,
-    client,
-    base,
-    input.account,
-    subscription,
-    meta,
+  const { subscription } = await subscribeWithKey(
+    prepared.pushManager,
+    prepared.meta.vapid_public_key,
   );
-  return { prefs, settings: result.settings };
+  return lockOf(env)(async () => {
+    const base: PushPrefs = {
+      enabled: true,
+      gateway: prepared.origin,
+      account: input.account,
+      epoch,
+      ...(input.categories
+        ? {
+            categories: advertisedOnly(
+              input.categories,
+              prepared.meta.preferences.categories,
+            ),
+          }
+        : {}),
+    };
+    const { prefs, result } = await createAndAdopt(
+      env,
+      prepared.client,
+      base,
+      input.account,
+      subscription,
+      prepared.meta,
+      false,
+    );
+    return { prefs, settings: result.settings };
+  });
 };
 
 /**
- * Disable (also used to drop a registration of another account): turned off locally first,
- * the record is retired and deleted with its bearer token (no signer needed; retried on
- * every start if the gateway is unreachable), then the browser subscription is dropped
- * unless another current record still uses it.
+ * Disable (also used to drop a registration of another account). Turned off locally at
+ * once (`epoch + 1`: operations in flight will not commit), then under the lock: every
+ * current record of the registered and the logged-in account is retired and deleted with
+ * its bearer token (no signer; retried on every start), and the browser subscription is
+ * dropped unless another account still uses it.
  */
 export const disablePush = async (
   env: PushEnv,
+  account?: string,
 ): Promise<{ pendingDeletes: number }> => {
   const prefs = loadPushPrefs(env.storage);
   savePushPrefs(env.storage, {
     enabled: false,
     ...(prefs.gateway ? { gateway: prefs.gateway } : {}),
+    epoch: epochOf(prefs) + 1,
   });
-  if (prefs.sub && prefs.account) {
-    await retireSub(env.store, prefs.sub, prefs.account);
-  }
-  const pendingDeletes = await retryRetiredDeletes(env.store, env.fetch);
-  const others = (await env.store.listRecords()).some((r) => !r.retired);
-  if (!others) {
-    try {
-      const pm = await env.pushManager();
-      await (await pm.getSubscription())?.unsubscribe();
-    } catch (e) {
-      env.log?.("push: unsubscribe failed", e);
+  const accounts = new Set(
+    [prefs.account, account].filter((a): a is string => !!a),
+  );
+  return lockOf(env)(async () => {
+    await retireAccounts(env.store, accounts);
+    const pendingDeletes = await retryRetiredDeletes(env.store, env.fetch);
+    const others = (await env.store.listRecords()).some((r) => !r.retired);
+    if (!others) {
+      try {
+        const pm = await env.pushManager();
+        await (await pm.getSubscription())?.unsubscribe();
+      } catch (e) {
+        env.log?.("push: unsubscribe failed", safeError(e));
+      }
     }
-  }
-  return { pendingDeletes };
+    return { pendingDeletes };
+  });
 };
 
 const currentClient = (
@@ -335,49 +510,53 @@ const currentClient = (
 };
 
 /** Reads the stored settings from the gateway (NIP-98) and adopts them. */
-export const readPushSettings = async (
+export const readPushSettings = (
   env: PushEnv,
   account: string,
-): Promise<Settings> => {
-  const prefs = loadPushPrefs(env.storage);
-  const client = currentClient(env, prefs, account);
-  const settings = await client.read(prefs.sub as string);
-  savePushPrefs(env.storage, adoptSettings(prefs, settings));
-  return settings;
-};
+): Promise<Settings> =>
+  lockOf(env)(async () => {
+    const prefs = loadPushPrefs(env.storage);
+    const client = currentClient(env, prefs, account);
+    const settings = await client.read(prefs.sub as string);
+    if (!commit(env, epochOf(prefs), adoptSettings(prefs, settings))) {
+      throw new PushFlowError("cancelled");
+    }
+    return settings;
+  });
 
 /** Changes only `categories`; the other preference members are kept. */
-export const editCategories = async (
+export const editCategories = (
   env: PushEnv,
   account: string,
   categories: string[],
-): Promise<Settings> => {
-  const prefs = loadPushPrefs(env.storage);
-  const client = currentClient(env, prefs, account);
-  const settings = await client.modify(prefs.sub as string, (cur) =>
-    categoryChange(cur, categories),
-  );
-  savePushPrefs(env.storage, adoptSettings(prefs, settings));
-  return settings;
-};
+): Promise<Settings> =>
+  lockOf(env)(async () => {
+    const prefs = loadPushPrefs(env.storage);
+    const client = currentClient(env, prefs, account);
+    const settings = await client.modify(prefs.sub as string, (cur) =>
+      categoryChange(cur, categories),
+    );
+    if (!commit(env, epochOf(prefs), adoptSettings(prefs, settings))) {
+      throw new PushFlowError("cancelled");
+    }
+    return settings;
+  });
 
-export const sendTestPush = async (
-  env: PushEnv,
-  account: string,
-): Promise<void> => {
-  const prefs = loadPushPrefs(env.storage);
-  await currentClient(env, prefs, account).test(prefs.sub as string);
-};
+export const sendTestPush = (env: PushEnv, account: string): Promise<void> =>
+  lockOf(env)(async () => {
+    const prefs = loadPushPrefs(env.storage);
+    await currentClient(env, prefs, account).test(prefs.sub as string);
+  });
 
 // ---------------------------------------------------------------------------
-// Start-up upkeep (C2)
+// Start-up upkeep (C2) and its foreground repair
 
 export type UpkeepOutcome =
   | "no-gateway"
   | "disabled"
   | "permission"
   | "account-mismatch"
-  | "no-signer"
+  | "needs-attention"
   | "created"
   | "replaced"
   | "reconciled"
@@ -385,14 +564,8 @@ export type UpkeepOutcome =
   | "error";
 
 export interface UpkeepInput {
-  /** The logged-in account (`lumiSetting.value.pubkey`). */
+  /** The logged-in account (`lumiSetting.value.pubkey`, persisted; no signer involved). */
   currentPubkey: string;
-  /**
-   * Account of the signer session restored by nostr-login, without asking the signer
-   * (`undefined` when logged out: the signer would open the login screen).
-   */
-  sessionPubkey: () => string | undefined;
-  signerTimeoutMs?: number;
 }
 
 export interface UpkeepResult {
@@ -401,43 +574,77 @@ export interface UpkeepResult {
 }
 
 /**
- * Start-up upkeep: never prompts and never blocks the app. Only when enabled locally, with
- * permission granted and the signer being the registered account: refresh metadata, make
- * sure the browser subscription uses the gateway key, then create (no current record),
- * replace the endpoint (endpoint or key changed) or reconcile (renew) and recover from the
- * renew failures that need the foreground. Retired deletes are retried in every case.
+ * Start-up upkeep: never prompts, never signs, never blocks the app. Only when enabled
+ * locally, with permission granted and the logged-in account being the registered one, and
+ * only with bearer calls on the stored record: refresh metadata, keep the browser
+ * subscription on the gateway key, replace the endpoint if it or the key changed, renew,
+ * and revive a `gone` endpoint. A step that needs the signer (create, NIP-98) marks the
+ * prefs `attention: "repair"` for a foreground action in the settings. Retired deletes are
+ * retried in every case.
  */
 export const runStartupUpkeep = async (
   env: PushEnv,
   input: UpkeepInput,
 ): Promise<UpkeepResult> => {
-  const prefs = loadPushPrefs(env.storage);
-  if (!prefs.gateway) {
+  if (!loadPushPrefs(env.storage).gateway) {
     return { outcome: "no-gateway" };
   }
-  let outcome: UpkeepOutcome;
-  try {
-    outcome = await upkeep(env, prefs, input);
-  } catch (e) {
-    env.log?.("push: start-up upkeep failed", e);
-    outcome = "error";
-  }
-  let pendingDeletes: number | undefined;
-  try {
-    pendingDeletes = await retryRetiredDeletes(env.store, env.fetch);
-  } catch (e) {
-    env.log?.("push: retired deletes failed", e);
-  }
-  return {
-    outcome,
-    ...(pendingDeletes !== undefined ? { pendingDeletes } : {}),
-  };
+  return lockOf(env)(async () => {
+    const prefs = loadPushPrefs(env.storage);
+    let outcome: UpkeepOutcome;
+    try {
+      outcome = await upkeep(env, prefs, input.currentPubkey, false);
+    } catch (e) {
+      if (e instanceof NeedsSignerError) {
+        commit(env, epochOf(prefs), {
+          ...loadPushPrefs(env.storage),
+          attention: "repair",
+        });
+        outcome = "needs-attention";
+      } else if (e instanceof PushFlowError && e.reason === "cancelled") {
+        outcome = "disabled";
+      } else {
+        env.log?.("push: start-up upkeep failed", safeError(e));
+        outcome = "error";
+      }
+    }
+    let pendingDeletes: number | undefined;
+    try {
+      pendingDeletes = await retryRetiredDeletes(env.store, env.fetch);
+    } catch (e) {
+      env.log?.("push: retired deletes failed", safeError(e));
+    }
+    return {
+      outcome,
+      ...(pendingDeletes !== undefined ? { pendingDeletes } : {}),
+    };
+  });
 };
+
+/**
+ * The same upkeep in the foreground with the user's signer (settings "Repair"): may
+ * re-create the subscription and sign NIP-98. Clears the attention mark on success.
+ */
+export const repairPush = (
+  env: PushEnv,
+  account: string,
+): Promise<UpkeepOutcome> =>
+  lockOf(env)(async () => {
+    const prefs = loadPushPrefs(env.storage);
+    if (!prefs.enabled) {
+      throw new PushFlowError("not-enabled");
+    }
+    const outcome = await upkeep(env, prefs, account, true);
+    const { attention: _done, ...rest } = loadPushPrefs(env.storage);
+    commit(env, epochOf(prefs), rest);
+    return outcome;
+  });
 
 const upkeep = async (
   env: PushEnv,
   prefs: PushPrefs,
-  input: UpkeepInput,
+  currentPubkey: string,
+  canSign: boolean,
 ): Promise<UpkeepOutcome> => {
   if (!prefs.enabled) {
     return "disabled";
@@ -446,23 +653,14 @@ const upkeep = async (
     return "permission";
   }
   const account = prefs.account;
-  if (!account || input.currentPubkey !== account) {
+  if (!account || currentPubkey !== account) {
     return "account-mismatch";
   }
-  if (input.sessionPubkey() !== account) {
-    return "no-signer";
-  }
-  const client = env.client(prefs.gateway as string);
-  try {
-    const pubkey = await withTimeout(
-      client.pubkey(),
-      input.signerTimeoutMs ?? 3000,
-    );
-    if (pubkey !== account) {
-      return "no-signer";
-    }
-  } catch {
-    return "no-signer";
+  const client = canSign
+    ? env.client(prefs.gateway as string)
+    : env.client(prefs.gateway as string, promptFreeSigner(account));
+  if (canSign && (await client.pubkey()) !== account) {
+    throw new PushFlowError("account");
   }
 
   const meta = await client.metadata(true);
@@ -474,6 +672,9 @@ const upkeep = async (
     ? await env.store.getRecord(api, prefs.sub, account)
     : undefined;
   if (!rec || rec.retired) {
+    if (!canSign) {
+      throw new NeedsSignerError();
+    }
     await createAndAdopt(env, client, prefs, account, subscription, meta);
     return "created";
   }
@@ -484,7 +685,15 @@ const upkeep = async (
     meta.vapid_public_key !== prefs.vapidPublicKey ||
     rec.endpointNeedsUpdate
   ) {
-    return replaceOrCreate(env, client, prefs, account, subscription, meta);
+    return replaceOrCreate(
+      env,
+      client,
+      prefs,
+      account,
+      subscription,
+      meta,
+      canSign,
+    );
   }
 
   const { failed } = await client.reconcile({ subscription });
@@ -496,6 +705,9 @@ const upkeep = async (
     return "reconciled";
   } catch (e) {
     if (isPushError(e, 404) || isPushError(e, 401, "invalid_token")) {
+      if (!canSign) {
+        throw new NeedsSignerError();
+      }
       await createAndAdopt(env, client, prefs, account, subscription, meta);
       return "created";
     }
@@ -503,10 +715,18 @@ const upkeep = async (
       // The push endpoint itself is dead: get a new one, then move the subscription.
       await (await pm.getSubscription())?.unsubscribe();
       ({ subscription } = await subscribeWithKey(pm, meta.vapid_public_key));
-      return replaceOrCreate(env, client, prefs, account, subscription, meta);
+      return replaceOrCreate(
+        env,
+        client,
+        prefs,
+        account,
+        subscription,
+        meta,
+        canSign,
+      );
     }
     // Offline, 5xx, rate limits: try again on the next start.
-    env.log?.("push: renew deferred", e);
+    env.log?.("push: renew deferred", safeError(e));
     return "deferred";
   }
 };

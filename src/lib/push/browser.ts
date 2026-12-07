@@ -10,22 +10,27 @@ import {
   type RecordStore,
 } from "@nostr-push/sdk";
 import { rxNostrSigner } from "@nostr-push/sdk/rx-nostr";
-import { createRxBackwardReq, nip07Signer } from "rx-nostr";
+import { createRxBackwardReq, type EventPacket, nip07Signer } from "rx-nostr";
 import { filter, firstValueFrom, take, timeout } from "rxjs";
 import { get } from "svelte/store";
-import { goto, replaceState } from "$app/navigation";
+import { goto } from "$app/navigation";
 import { page } from "$app/state";
 import { t as _ } from "@konemono/svelte5-i18n";
 import { addToast } from "#lib/components/Elements/Toast.svelte";
-import { app, defaultRelays } from "#lib/stores/stores.ts";
+import { app, queryClient } from "#lib/stores/stores.ts";
 import { lumiSetting } from "#lib/stores/globalRunes.svelte.ts";
+import { getKind10002Key } from "#lib/func/localStorageKeys.ts";
 import {
+  localLock,
   type PushEnv,
+  type PushLock,
   type PushManagerLike,
   runStartupUpkeep,
+  safeError,
   withTimeout,
 } from "./registration";
 import {
+  configuredReadRelays,
   handleColdTap,
   handleWarmTap,
   type TapDeps,
@@ -43,8 +48,17 @@ export const pushStore = (): RecordStore => {
   return store;
 };
 
-const log = (message: string, error?: unknown) =>
-  console.warn(message, error ?? "");
+/** Logs an operation name and a safe summary only (never bodies or error objects). */
+const log = (message: string, error?: string) =>
+  console.warn(error ? `${message}: ${error}` : message);
+
+const LOCK_NAME = "lumilumi-nostr-push";
+const fallbackLock = localLock();
+/** Web Locks (shared by every tab of this origin), else an in-page lock. */
+const pushLock: PushLock = (fn) =>
+  typeof navigator !== "undefined" && navigator.locks
+    ? navigator.locks.request(LOCK_NAME, fn)
+    : fallbackLock(fn);
 
 export const pushSupported = (): boolean =>
   typeof window !== "undefined" &&
@@ -56,11 +70,11 @@ export const pushSupported = (): boolean =>
 export const pushEnv = (): PushEnv => ({
   store: pushStore(),
   storage: localStorage,
-  client: (gateway) =>
+  client: (gateway, signer) =>
     new NostrPushClient({
       gateway,
       store: pushStore(),
-      signer: rxNostrSigner(nip07Signer()),
+      signer: signer ?? rxNostrSigner(nip07Signer()),
     }),
   pushManager: async (): Promise<PushManagerLike> => {
     if (!("serviceWorker" in navigator)) {
@@ -76,27 +90,13 @@ export const pushEnv = (): PushEnv => ({
     typeof Notification === "undefined"
       ? "unsupported"
       : Notification.permission,
+  lock: pushLock,
   log,
 });
 
-/**
- * The account of the session nostr-login restored, read from its own storage. `undefined`
- * when logged out: asking `window.nostr` then would open the login screen.
- */
-export const nostrLoginSessionPubkey = (): string | undefined => {
-  try {
-    const info = JSON.parse(
-      localStorage.getItem("__nostrlogin_nip46") ?? "null",
-    );
-    return typeof info?.pubkey === "string" ? info.pubkey : undefined;
-  } catch {
-    return undefined;
-  }
-};
-
 let upkeepRunning = false;
 
-/** Start-up upkeep (after nostr-login init). Never throws, never prompts. */
+/** Start-up upkeep (bearer only, no signer). Never throws, never prompts. */
 export const startPushUpkeep = async (): Promise<void> => {
   if (!pushSupported() || upkeepRunning) {
     return;
@@ -105,46 +105,63 @@ export const startPushUpkeep = async (): Promise<void> => {
   try {
     const result = await runStartupUpkeep(pushEnv(), {
       currentPubkey: lumiSetting.value.pubkey,
-      sessionPubkey: nostrLoginSessionPubkey,
     });
-    console.log("push: start-up upkeep", result);
+    console.log(`push: start-up upkeep ${result.outcome}`);
   } catch (e) {
-    log("push: start-up upkeep failed", e);
+    log("push: start-up upkeep failed", safeError(e));
   } finally {
     upkeepRunning = false;
   }
 };
 
-const readRelayUrls = (): string[] =>
-  Object.values(get(defaultRelays) ?? {})
-    .filter((r) => r.read)
-    .map((r) => r.url);
+const RELAYS_POLL_MS = 250;
 
-/** Waits for the app's read relays (set once settings and relays are loaded). */
-const waitReadRelays = (): Promise<string[]> =>
-  new Promise((resolve) => {
-    const now = readRelayUrls();
-    if (now.length > 0) {
-      resolve(now);
-      return;
+/** The account's kind:10002 as the app cached it (query cache, then localStorage). */
+const cachedKind10002 = (
+  pubkey: string,
+): { kind: number; tags: string[][] } | undefined => {
+  const packet = queryClient.getQueryData<EventPacket>([
+    "naddr",
+    `10002:${pubkey}:`,
+  ]);
+  if (packet?.event) {
+    return packet.event;
+  }
+  try {
+    const stored = JSON.parse(
+      localStorage.getItem(getKind10002Key(pubkey)) ?? "null",
+    );
+    return stored?.pubkey === pubkey ? stored : undefined;
+  } catch {
+    return undefined;
+  }
+};
+
+const accountReadRelays = (): string[] => {
+  const setting = lumiSetting.value;
+  if (!setting.pubkey) {
+    return [];
+  }
+  return configuredReadRelays(
+    setting,
+    setting.useRelaySet === "0" ? cachedKind10002(setting.pubkey) : undefined,
+  );
+};
+
+/**
+ * Waits for the account's configured read relays (settings loaded, kind:10002 cached).
+ * Never the app's current default relays: they can come from the URL (relay hints).
+ */
+const waitReadRelays = async (): Promise<string[]> => {
+  const deadline = Date.now() + RELAYS_TIMEOUT_MS;
+  for (;;) {
+    const urls = accountReadRelays();
+    if (urls.length > 0 || Date.now() >= deadline) {
+      return urls;
     }
-    let done = false;
-    let unsubscribe: (() => void) | undefined;
-    const finish = (urls: string[]) => {
-      if (done) return;
-      done = true;
-      clearTimeout(timer);
-      queueMicrotask(() => unsubscribe?.());
-      resolve(urls);
-    };
-    const timer = setTimeout(() => finish([]), RELAYS_TIMEOUT_MS);
-    unsubscribe = defaultRelays.subscribe(() => {
-      const urls = readRelayUrls();
-      if (urls.length > 0) {
-        finish(urls);
-      }
-    });
-  });
+    await new Promise((r) => setTimeout(r, RELAYS_POLL_MS));
+  }
+};
 
 const fetchEvent = async (
   id: string,
@@ -175,7 +192,7 @@ const tapDeps = (cold: boolean): TapDeps => ({
   currentPubkey: () => lumiSetting.value.pubkey,
   readRelays: waitReadRelays,
   fetchEvent,
-  goto: (path) => goto(path, cold ? { replaceState: true } : {}),
+  goto: (path) => goto(path, cold ? { replace: true } : {}),
   toast: (kind) =>
     addToast({
       data: {
@@ -203,12 +220,12 @@ export const handlePushColdTap = async (): Promise<void> => {
       () => {
         const url = new URL(location.href);
         url.hash = "";
-        return replaceState(url, page.state);
+        return goto(url, { state: page.state, shallow: true, replace: true });
       },
       tapDeps(true),
     );
   } catch (e) {
-    log("push: cold tap failed", e);
+    log("push: cold tap failed", safeError(e));
   }
 };
 
@@ -229,6 +246,6 @@ export const handlePushMessage = async (data: {
     }
     // `nostr-push:sync`: the notifications page fetches from relays when opened; no-op.
   } catch (e) {
-    log("push: message handling failed", e);
+    log("push: message handling failed", safeError(e));
   }
 };
