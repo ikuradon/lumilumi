@@ -9,7 +9,7 @@ import {
   type NostrPush,
 } from "@nostr-push/sdk/manager/core";
 import { rxNostrFetcher } from "@nostr-push/sdk/rx-nostr";
-import { type Event as SignedEvent, verifyEvent } from "nostr-tools/pure";
+import { verifyEvent } from "nostr-tools/pure";
 import type { EventPacket } from "rx-nostr";
 import { get } from "svelte/store";
 import { goto } from "$app/navigation";
@@ -71,8 +71,8 @@ const accountReadRelays = (account: string): string[] => {
 
 const create = (): NostrPush => {
   const push = createNostrPush({
-    // structuredClone: nostr-tools caches its result on the event object.
-    verifier: (e) => verifyEvent(structuredClone(e) as SignedEvent),
+    // The SDK passes the verifier a copy of each event (nostr-tools caches on the object).
+    verifier: verifyEvent,
     presence: nostrLoginPresence(),
     relays: (account) =>
       waitReadRelays(() => accountReadRelays(account), RELAYS_TIMEOUT_MS),
@@ -85,6 +85,10 @@ const create = (): NostrPush => {
   });
   push.onNotificationClick(async (click) => {
     const { path, toast } = clickRoute(click);
+    // Codes only (never the event or the account).
+    console.log(
+      `push: tap ${click.source} ${click.type} ${click.failure ?? (click.target ? "target" : "none")}`,
+    );
     if (toast) {
       addToast({
         data: {
