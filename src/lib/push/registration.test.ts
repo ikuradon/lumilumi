@@ -524,6 +524,34 @@ describe("start-up upkeep", () => {
     ).toEqual(["reply"]);
   });
 
+  it("replace 409 endpoint_exists: a failed category PATCH keeps the prefs and the Repair mark", async () => {
+    await enable(["reply"]);
+    const old = prefs().sub!;
+    const key = new Uint8Array(c.pm.subscription!.options.applicationServerKey);
+    await c.pm.subscription!.unsubscribe();
+    await c.pm.subscribe({ applicationServerKey: key });
+    const other = c.gw.seed(c.signer.pubkey, c.pm.subscription!.endpoint, {
+      categories: ["dm", "mention"],
+    });
+    expect((await upkeep()).outcome).toBe("needs-attention");
+    c.gw.override("PATCH", { status: 503 });
+    await expect(repair()).rejects.toMatchObject({ status: 503 });
+    expect(prefs()).toMatchObject({
+      sub: old,
+      categories: ["reply"],
+      attention: "repair",
+    });
+    expect((await upkeep()).outcome).toBe("needs-attention");
+    expect(await repair()).toBe("created");
+    expect(prefs()).toMatchObject({
+      sub: other.settings.id,
+      categories: ["reply"],
+    });
+    expect(
+      c.gw.subs.get(other.settings.id)!.settings.preferences.categories,
+    ).toEqual(["reply"]);
+  });
+
   /**
    * The Service Worker flags the record (`endpointNeedsUpdate`) between the upkeep's record
    * read and `reconcile`, and another subscription already holds the endpoint.

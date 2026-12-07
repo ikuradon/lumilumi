@@ -389,6 +389,27 @@ const createAndAdopt = async (
         }
       : {}),
   });
+  let { settings } = result;
+  if (
+    categories &&
+    prefs.sub &&
+    settings.id !== prefs.sub &&
+    categoryChange(settings, categories)
+  ) {
+    // The gateway answered with another subscription of this account (it already held the
+    // endpoint): keep the user's categories rather than adopting its (DM included). Done
+    // before the commit, so a failure leaves the prefs (and the Repair mark) as they were.
+    try {
+      settings = await client.modify(settings.id, (cur) =>
+        categoryChange(cur, categories),
+      );
+    } catch (e) {
+      if (epochOf(loadPushPrefs(env.storage)) !== epoch) {
+        await dropAccounts(env, new Set([account]));
+      }
+      throw e;
+    }
+  }
   const { attention: _done, ...rest } = prefs;
   const next = adoptSettings(
     {
@@ -398,7 +419,7 @@ const createAndAdopt = async (
       endpoint: subscription.endpoint,
       vapidPublicKey: meta.vapid_public_key,
     },
-    result.settings,
+    settings,
   );
   if (!commit(env, epoch, next, requireEnabled)) {
     // Disabled meanwhile: take the new registration down at once (bearer delete) and
@@ -406,24 +427,7 @@ const createAndAdopt = async (
     await dropAccounts(env, new Set([account]));
     throw new PushFlowError("cancelled");
   }
-  if (
-    categories &&
-    prefs.sub &&
-    result.settings.id !== prefs.sub &&
-    categoryChange(result.settings, categories)
-  ) {
-    // The gateway answered with another subscription of this account (it already held the
-    // endpoint): keep the user's categories rather than adopting its (DM included).
-    const settings = await client.modify(result.settings.id, (cur) =>
-      categoryChange(cur, categories),
-    );
-    const kept = adoptSettings(next, settings);
-    if (!commit(env, epoch, kept, requireEnabled)) {
-      throw new PushFlowError("cancelled");
-    }
-    return { prefs: kept, result: { ...result, settings } };
-  }
-  return { prefs: next, result };
+  return { prefs: next, result: { ...result, settings } };
 };
 
 /**
