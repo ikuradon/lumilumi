@@ -9,6 +9,7 @@
     loadPushPrefs,
     publicCategories,
     PUSH_PREFS_CHANGED,
+    PUSH_PREFS_KEY,
     toggleCategory,
     type PushPrefs,
   } from "#lib/push/prefs.ts";
@@ -96,8 +97,11 @@
     // Another signer (nostr-login switch): a new Load and a fresh DM consent are needed.
     const off = onLiveSignerChange(invalidate);
     // Start-up upkeep (or another tab) changed the prefs: show the current state.
+    // Another tab enabled, edited or disabled push: show its state, not ours.
     const onStorage = (e: StorageEvent) => {
-      if (e.storageArea === localStorage) reloadPrefs();
+      if (e.storageArea === localStorage && e.key === PUSH_PREFS_KEY) {
+        refreshFromOtherTab();
+      }
     };
     window.addEventListener(PUSH_PREFS_CHANGED, reloadPrefs);
     window.addEventListener("storage", onStorage);
@@ -121,21 +125,46 @@
     selected = prefs.categories ?? [];
     permission = Notification.permission;
     ready = true;
-    if (enabledHere && prefs.gateway) {
-      const gateway = prefs.gateway;
-      const e = env;
-      await run(async () => {
-        enabledMeta = await e.client(gateway).metadata(true);
-        // Sign the NIP-98 read only with a signer nostr-login already authenticated
-        // (never a login prompt); otherwise the local copy is shown.
-        if (await signerLiveFor(account)) {
-          settings = await readPushSettings(e, account);
-          selected = [...settings.preferences.categories];
-          reloadPrefs();
-        }
-      });
-    }
+    await refreshRemote();
   });
+
+  /** Metadata and (with a live signer) the gateway's settings of the enabled gateway. */
+  const refreshRemote = async () => {
+    if (!env || !enabledHere || !prefs.gateway) {
+      return;
+    }
+    const gateway = prefs.gateway;
+    const e = env;
+    await run(async () => {
+      enabledMeta = await e.client(gateway).metadata(true);
+      // Sign the NIP-98 read only with a signer nostr-login already authenticated
+      // (never a login prompt); otherwise the local copy is shown.
+      if (await signerLiveFor(account)) {
+        settings = await readPushSettings(e, account);
+        selected = [...settings.preferences.categories];
+        reloadPrefs();
+      }
+    });
+  };
+
+  /** The prefs changed in another tab: drop what this page showed, then re-read. */
+  const refreshFromOtherTab = () => {
+    if (!env) {
+      return;
+    }
+    reloadPrefs();
+    invalidate();
+    settings = undefined;
+    enabledMeta = undefined;
+    selected = prefs.categories ?? [];
+    if (prefs.gateway) {
+      gatewayInput = prefs.gateway;
+    }
+    permission = Notification.permission;
+    if (!busy) {
+      void refreshRemote();
+    }
+  };
 
   const loadGateway = () => {
     invalidate();
@@ -220,7 +249,7 @@
   const repair = () =>
     run(async () => {
       await signerLiveFor(account);
-      await repairPush(env as PushEnv, account);
+      await repairPush(env as PushEnv, account, () => lumiSetting.value.pubkey);
       reloadPrefs();
       // Show what the gateway holds now (repair may have re-created the subscription).
       settings = await readPushSettings(env as PushEnv, account);

@@ -576,7 +576,8 @@
       "unsupportedGateway": "This gateway uses an unsupported protocol version.",
       "gateway": "The gateway answered {status} {code}",
       "stale": "Load the gateway again before turning notifications on.",
-      "cancelled": "Notifications were turned off while this was in progress."
+      "cancelled": "Notifications were turned off while this was in progress.",
+      "retry": "The browser subscription changed meanwhile. Please try again."
     },
     "tap": {
       "title": "Notification",

@@ -94,7 +94,7 @@ const lockOf = (env: PushEnv): PushLock => env.lock ?? sharedLocalLock;
 /** A flow refused for a reason the settings screen explains. */
 export class PushFlowError extends Error {
   readonly reason:
-    "permission" | "account" | "not-enabled" | "stale" | "cancelled";
+    "permission" | "account" | "not-enabled" | "stale" | "cancelled" | "retry";
   constructor(reason: PushFlowError["reason"]) {
     super(`push: ${reason}`);
     this.name = "PushFlowError";
@@ -130,8 +130,13 @@ export const promptFreeSigner = (account: string): Nip07Signer => ({
 export const boundSigner = (
   signer: Nip07Signer,
   account: string,
+  /** The logged-in account now (`lumiSetting`), checked on every call when given. */
+  currentAccount?: () => string,
 ): Nip07Signer => ({
   getPublicKey: async () => {
+    if (currentAccount && currentAccount() !== account) {
+      throw new PushFlowError("account");
+    }
     if ((await signer.getPublicKey()) !== account) {
       throw new PushFlowError("account");
     }
@@ -140,6 +145,7 @@ export const boundSigner = (
   signEvent: async (template) => {
     const event = await signer.signEvent(template);
     if (
+      (currentAccount && currentAccount() !== account) ||
       event?.pubkey !== account ||
       !verifyEvent(structuredClone(event) as SignedEvent)
     ) {
@@ -155,6 +161,7 @@ const FLOW_ERROR_KEYS: Record<PushFlowError["reason"], string> = {
   "not-enabled": "push.error.notEnabled",
   stale: "push.error.stale",
   cancelled: "push.error.cancelled",
+  retry: "push.error.retry",
 };
 
 const KNOWN_CODES: ReadonlySet<string> = new Set(ERROR_CODES);
@@ -306,9 +313,42 @@ const dropAccounts = async (
   return pending;
 };
 
+const b64url = (buf: ArrayBuffer | null | undefined): string | undefined =>
+  buf
+    ? btoa(String.fromCharCode(...new Uint8Array(buf)))
+        .replace(/\+/g, "-")
+        .replace(/\//g, "_")
+        .replace(/=+$/, "")
+    : undefined;
+
+/**
+ * `true` if the browser still holds `subscription` (same endpoint, same keys and, when
+ * the browser reports it, the same VAPID key). Another tab's Disable may have removed it.
+ */
+const stillSubscribed = async (
+  pm: PushManagerLike,
+  subscription: PushSubscriptionJson,
+  vapidPublicKey: string,
+): Promise<boolean> => {
+  const now = await pm.getSubscription();
+  if (!now || now.endpoint !== subscription.endpoint) {
+    return false;
+  }
+  const key = b64url(now.options?.applicationServerKey);
+  return (
+    b64url(now.getKey("p256dh")) === subscription.keys.p256dh &&
+    b64url(now.getKey("auth")) === subscription.keys.auth &&
+    (key === undefined || key === vapidPublicKey)
+  );
+};
+
 /**
  * Create (or re-create), retire older records and adopt the gateway's stored settings.
- * If a disable happened meanwhile, the new registration is retired and nothing is saved.
+ * Before sending, under the caller's lock: the client's account is re-checked (a bound
+ * signer refuses another live account) and the browser must still hold `subscription`;
+ * if not, nothing is created and `retry` asks for a new tap (no subscribe here: it may
+ * need user activation). If a disable happened meanwhile, the new registration is deleted
+ * again and nothing is saved.
  */
 const createAndAdopt = async (
   env: PushEnv,
@@ -317,9 +357,16 @@ const createAndAdopt = async (
   account: string,
   subscription: PushSubscriptionJson,
   meta: GatewayMetadata,
+  pm: PushManagerLike,
   requireEnabled = true,
 ): Promise<{ prefs: PushPrefs; result: CreateResult }> => {
   const epoch = epochOf(prefs);
+  if ((await client.pubkey()) !== account) {
+    throw new PushFlowError("account");
+  }
+  if (!(await stillSubscribed(pm, subscription, meta.vapid_public_key))) {
+    throw new PushFlowError("retry");
+  }
   const categories = prefs.categories
     ? advertisedOnly(prefs.categories, meta.preferences.categories)
     : undefined;
@@ -370,6 +417,7 @@ const replaceOrCreate = async (
   account: string,
   subscription: PushSubscriptionJson,
   meta: GatewayMetadata,
+  pm: PushManagerLike,
   canSign: boolean,
 ): Promise<UpkeepOutcome> => {
   const sub = prefs.sub as string;
@@ -394,7 +442,15 @@ const replaceOrCreate = async (
         if (!canSign) {
           throw new NeedsSignerError();
         }
-        await createAndAdopt(env, client, prefs, account, subscription, meta);
+        await createAndAdopt(
+          env,
+          client,
+          prefs,
+          account,
+          subscription,
+          meta,
+          pm,
+        );
         return "created";
       }
       const other = (e as NostrPushError).body?.id;
@@ -551,6 +607,7 @@ export const enablePush = async (
         input.account,
         subscription,
         prepared.meta,
+        prepared.pushManager,
         false,
       );
       return { prefs, settings: result.settings };
@@ -722,13 +779,15 @@ export const runStartupUpkeep = async (
 export const repairPush = (
   env: PushEnv,
   account: string,
+  /** The logged-in account now (`lumiSetting`), re-checked before every change. */
+  currentAccount?: () => string,
 ): Promise<UpkeepOutcome> =>
   lockOf(env)(async () => {
     const prefs = loadPushPrefs(env.storage);
     if (!prefs.enabled) {
       throw new PushFlowError("not-enabled");
     }
-    const outcome = await upkeep(env, prefs, account, true);
+    const outcome = await upkeep(env, prefs, account, true, currentAccount);
     const { attention: _done, ...rest } = loadPushPrefs(env.storage);
     commit(env, epochOf(prefs), rest);
     return outcome;
@@ -739,6 +798,7 @@ const upkeep = async (
   prefs: PushPrefs,
   currentPubkey: string,
   canSign: boolean,
+  currentAccount?: () => string,
 ): Promise<UpkeepOutcome> => {
   if (!prefs.enabled) {
     return "disabled";
@@ -750,15 +810,25 @@ const upkeep = async (
   if (!account || currentPubkey !== account) {
     return "account-mismatch";
   }
+  // Foreground: the user's signer bound to the registered account (as for Enable).
+  const gateway = prefs.gateway as string;
   const client = canSign
-    ? env.client(prefs.gateway as string)
-    : env.client(prefs.gateway as string, promptFreeSigner(account));
-  if (canSign && (await client.pubkey()) !== account) {
-    throw new PushFlowError("account");
-  }
+    ? env.client(
+        gateway,
+        boundSigner(env.client(gateway).signer, account, currentAccount),
+      )
+    : env.client(gateway, promptFreeSigner(account));
+  /** The live signer (and logged-in account) must still be `account`. */
+  const checkAccount = async () => {
+    if ((await client.pubkey()) !== account) {
+      throw new PushFlowError("account");
+    }
+  };
+  await checkAccount();
 
   const meta = await client.metadata(true);
   const api = await client.api();
+  await checkAccount(); // right before the push manager is touched
   const pm = await env.pushManager();
   let { subscription } = await subscribeWithKey(pm, meta.vapid_public_key);
 
@@ -769,7 +839,7 @@ const upkeep = async (
     if (!canSign) {
       throw new NeedsSignerError();
     }
-    await createAndAdopt(env, client, prefs, account, subscription, meta);
+    await createAndAdopt(env, client, prefs, account, subscription, meta, pm);
     return "created";
   }
   await retireOthers(env.store, api, account, rec.sub);
@@ -786,6 +856,7 @@ const upkeep = async (
       account,
       subscription,
       meta,
+      pm,
       canSign,
     );
   }
@@ -802,11 +873,12 @@ const upkeep = async (
       if (!canSign) {
         throw new NeedsSignerError();
       }
-      await createAndAdopt(env, client, prefs, account, subscription, meta);
+      await createAndAdopt(env, client, prefs, account, subscription, meta, pm);
       return "created";
     }
     if (isPushError(e, 409, "gone")) {
       // The push endpoint itself is dead: get a new one, then move the subscription.
+      await checkAccount();
       await (await pm.getSubscription())?.unsubscribe();
       ({ subscription } = await subscribeWithKey(pm, meta.vapid_public_key));
       return replaceOrCreate(
@@ -816,6 +888,7 @@ const upkeep = async (
         account,
         subscription,
         meta,
+        pm,
         canSign,
       );
     }

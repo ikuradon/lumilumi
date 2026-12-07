@@ -883,3 +883,136 @@ describe("Enable is bound to the confirmed account (M2)", () => {
     ).rejects.toMatchObject({ reason: "account" });
   });
 });
+
+describe("create only for the subscription the browser still holds (M3)", () => {
+  it("Enable in tab B while tab A's Disable DELETE is pending: retry, nothing committed", async () => {
+    await enable();
+    const oldEndpoint = c.pm.subscription?.endpoint;
+    // Tab A: Disable, held at the gateway DELETE (it owns the shared lock).
+    const held = c.gw.hold("DELETE /subscriptions/");
+    const disabling = disablePush(c.env, c.signer.pubkey);
+    await held.reached;
+    // Tab B (same origin: same push manager, prefs and lock): Load and Enable under the
+    // new epoch. Its subscribe returns the old endpoint, which A is about to remove.
+    const prepared = await prepare();
+    const enabling = enablePush(c.env, {
+      prepared,
+      gatewayInput: c.gw.origin,
+      account: c.signer.pubkey,
+      requestPermission: async () => "granted",
+    });
+    await new Promise((r) => setTimeout(r, 0));
+    held.release();
+    await disabling;
+    await expect(enabling).rejects.toMatchObject({ reason: "retry" });
+    expect(pushErrorText(new PushFlowError("retry")).key).toBe(
+      "push.error.retry",
+    );
+    // Consistent: off locally, nothing at the gateway, no browser subscription, and the
+    // removed endpoint was never sent again.
+    expect(prefs().enabled).toBe(false);
+    expect(c.pm.subscription).toBeNull();
+    expect(c.gw.subs.size).toBe(0);
+    expect(await current()).toEqual([]);
+    expect(c.gw.calls.filter((k) => k === "POST /subscriptions")).toHaveLength(
+      1,
+    );
+    expect(oldEndpoint).toBeDefined();
+    // A fresh tap then works with a new endpoint.
+    const again = await enable();
+    expect(again.prefs.endpoint).toBe(c.pm.subscription?.endpoint);
+    expect(again.prefs.endpoint).not.toBe(oldEndpoint);
+  });
+
+  it("a subscription replaced with other keys meanwhile: retry, no create", async () => {
+    const prepared = await prepare();
+    // Another operation owns the lock while Enable subscribes ...
+    const lock = localLock();
+    const release = deferred<void>();
+    const owner = lock(() => release.promise);
+    const enabling = enablePush(
+      { ...c.env, lock },
+      {
+        prepared,
+        gatewayInput: c.gw.origin,
+        account: c.signer.pubkey,
+        requestPermission: async () => "granted",
+      },
+    );
+    await new Promise((r) => setTimeout(r, 0));
+    expect(c.pm.subscription).not.toBeNull();
+    // ... and the browser subscription is replaced (same endpoint origin, new keys).
+    const key = new Uint8Array(c.pm.subscription!.options.applicationServerKey);
+    await c.pm.subscription!.unsubscribe();
+    await c.pm.subscribe({ applicationServerKey: key });
+    release.resolve();
+    await owner;
+    await expect(enabling).rejects.toMatchObject({ reason: "retry" });
+    expect(c.gw.calls.filter((k) => k.startsWith("POST "))).toEqual([]);
+    expect(c.gw.subs.size).toBe(0);
+    expect(prefs().enabled).toBe(false);
+  });
+});
+
+describe("Repair is bound to the registered account (M4)", () => {
+  const loseRecord = async () => {
+    for (const r of await c.store.listRecords()) {
+      await c.store.deleteRecord(r.gateway, r.sub, r.to);
+    }
+  };
+
+  it("signer switches A→B while metadata loads: no create for B, refused", async () => {
+    await enable(["reply", "dm"]);
+    await loseRecord();
+    const a = c.signer.pubkey;
+    const before = c.gw.calls.length;
+    const held = c.gw.hold("GET /.well-known");
+    const repairing = repair();
+    await held.reached; // the first account check has passed
+    c.signer = testSigner(); // B
+    held.release();
+    await expect(repairing).rejects.toMatchObject({ reason: "account" });
+    expect(
+      c.gw.calls.slice(before).filter((k) => k.startsWith("POST ")),
+    ).toEqual([]);
+    expect([...c.gw.subs.values()].map((s) => s.pubkey)).toEqual([a]);
+    expect(await c.store.listRecords()).toEqual([]);
+    expect(prefs()).toMatchObject({ enabled: true, account: a });
+  });
+
+  it("logged-in account changes during Repair: refused before any change", async () => {
+    await enable();
+    await loseRecord();
+    let now = c.signer.pubkey;
+    const before = c.gw.calls.length;
+    const held = c.gw.hold("GET /.well-known");
+    const repairing = repairPush(c.env, c.signer.pubkey, () => now);
+    await held.reached;
+    now = testSigner().pubkey;
+    c.pm.calls = 0;
+    held.release();
+    await expect(repairing).rejects.toMatchObject({ reason: "account" });
+    expect(c.pm.calls).toBe(0);
+    expect(
+      c.gw.calls.slice(before).filter((k) => k.startsWith("POST ")),
+    ).toEqual([]);
+  });
+
+  it("a signer reporting A but signing as B: Repair sends no create", async () => {
+    await enable();
+    await loseRecord();
+    const a = c.signer.pubkey;
+    const otherSk = generateSecretKey();
+    c.signer = {
+      pubkey: a,
+      getPublicKey: async () => a,
+      signEvent: async (t) => finalizeEvent(t, otherSk),
+    };
+    const before = c.gw.calls.length;
+    await expect(repair()).rejects.toMatchObject({ reason: "account" });
+    expect(
+      c.gw.calls.slice(before).filter((k) => k.startsWith("POST ")),
+    ).toEqual([]);
+    expect(await c.store.listRecords()).toEqual([]);
+  });
+});
