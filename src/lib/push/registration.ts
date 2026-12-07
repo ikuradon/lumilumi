@@ -11,6 +11,7 @@
  */
 import {
   type CreateResult,
+  EndpointExistsError,
   type GatewayMetadata,
   type Nip07Signer,
   type NostrPushClient,
@@ -19,10 +20,13 @@ import {
   type RecordStore,
   retryRetiredDeletes,
   type Settings,
+  SignerMismatchError,
   subscribeWithKey,
+  subscriptionJson,
+  subscriptionVapidKey,
   UnsupportedGatewayError,
 } from "@nostr-push/sdk";
-import { ERROR_CODES } from "@nostr-push/protocol";
+import { canonicalBase64url, ERROR_CODES } from "@nostr-push/protocol";
 import { type Event as SignedEvent, verifyEvent } from "nostr-tools";
 import {
   adoptSettings,
@@ -44,9 +48,7 @@ export type PushClient = Pick<
   | "create"
   | "read"
   | "modify"
-  | "renew"
   | "replaceEndpoint"
-  | "remove"
   | "reconcile"
   | "test"
 >;
@@ -191,6 +193,9 @@ export const pushErrorText = (
   if (e instanceof PushFlowError) {
     return { key: FLOW_ERROR_KEYS[e.reason] };
   }
+  if (e instanceof SignerMismatchError) {
+    return { key: FLOW_ERROR_KEYS.account };
+  }
   if (e instanceof UnsupportedGatewayError) {
     return { key: "push.error.unsupportedGateway" };
   }
@@ -313,18 +318,6 @@ const dropAccounts = async (
   return pending;
 };
 
-const b64url = (buf: ArrayBuffer | null | undefined): string | undefined =>
-  buf
-    ? btoa(String.fromCharCode(...new Uint8Array(buf)))
-        .replace(/\+/g, "-")
-        .replace(/\//g, "_")
-        .replace(/=+$/, "")
-    : undefined;
-
-/** Unpadded base64url of a base64 or base64url string (padded keys are valid too). */
-const canonicalB64url = (key: string): string =>
-  key.replace(/\+/g, "-").replace(/\//g, "_").replace(/=+$/, "");
-
 /**
  * `true` if the browser still holds `subscription` (same endpoint, same keys and, when
  * the browser reports it, the same VAPID key). Another tab's Disable may have removed it.
@@ -338,16 +331,24 @@ const stillSubscribed = async (
   if (!now || now.endpoint !== subscription.endpoint) {
     return false;
   }
-  const key = b64url(now.options?.applicationServerKey);
+  let held: PushSubscriptionJson;
+  try {
+    held = subscriptionJson(now);
+  } catch {
+    return false; // no keys
+  }
+  const key = subscriptionVapidKey(now);
   return (
-    b64url(now.getKey("p256dh")) === subscription.keys.p256dh &&
-    b64url(now.getKey("auth")) === subscription.keys.auth &&
-    (key === undefined || key === canonicalB64url(vapidPublicKey))
+    held.keys.p256dh === subscription.keys.p256dh &&
+    held.keys.auth === subscription.keys.auth &&
+    (key === undefined || key === canonicalBase64url(vapidPublicKey))
   );
 };
 
 /**
- * Create (or re-create), retire older records and adopt the gateway's stored settings.
+ * Create (or re-create) and adopt the gateway's stored settings. The SDK's `create` retires
+ * the account's older records at this gateway and deletes them (leftovers are retried by
+ * `retryRetiredDeletes`).
  * Before sending, under the caller's lock: the client's account is re-checked (a bound
  * signer refuses another live account) and the browser must still hold `subscription`;
  * if not, nothing is created and `retry` asks for a new tap (no subscribe here: it may
@@ -387,7 +388,6 @@ const createAndAdopt = async (
         }
       : {}),
   });
-  const api = await client.api();
   const { attention: _done, ...rest } = prefs;
   const next = adoptSettings(
     {
@@ -405,14 +405,14 @@ const createAndAdopt = async (
     await dropAccounts(env, new Set([account]));
     throw new PushFlowError("cancelled");
   }
-  await retireOthers(env.store, api, account, result.settings.id);
   return { prefs: next, result };
 };
 
 /**
- * Move the current subscription to a new endpoint (`PUT /endpoint`, bearer). `404` or
- * `401 invalid_token` → create (foreground only; the old record is retired);
- * `409 endpoint_exists` → delete the other id and retry once.
+ * Move the current subscription to a new endpoint (`PUT /endpoint`, bearer). `404`,
+ * `401 invalid_token` or `409 endpoint_exists` (`EndpointExistsError`: another
+ * subscription already has the endpoint) → create (foreground only); the create gets the
+ * gateway's subscription for the endpoint and retires the old record.
  */
 const replaceOrCreate = async (
   env: PushEnv,
@@ -424,53 +424,35 @@ const replaceOrCreate = async (
   pm: PushManagerLike,
   canSign: boolean,
 ): Promise<UpkeepOutcome> => {
-  const sub = prefs.sub as string;
-  for (let attempt = 0; ; attempt++) {
-    try {
-      await client.replaceEndpoint(sub, subscription, {
-        vapidPublicKey: meta.vapid_public_key,
-      });
-      const { attention: _done, ...rest } = prefs;
-      if (
-        !commit(env, epochOf(prefs), {
-          ...rest,
-          endpoint: subscription.endpoint,
-          vapidPublicKey: meta.vapid_public_key,
-        })
-      ) {
-        throw new PushFlowError("cancelled");
+  try {
+    await client.replaceEndpoint(prefs.sub as string, subscription, {
+      vapidPublicKey: meta.vapid_public_key,
+    });
+  } catch (e) {
+    if (
+      e instanceof EndpointExistsError ||
+      isPushError(e, 404) ||
+      isPushError(e, 401, "invalid_token")
+    ) {
+      if (!canSign) {
+        throw new NeedsSignerError();
       }
-      return "replaced";
-    } catch (e) {
-      if (isPushError(e, 404) || isPushError(e, 401, "invalid_token")) {
-        if (!canSign) {
-          throw new NeedsSignerError();
-        }
-        await createAndAdopt(
-          env,
-          client,
-          prefs,
-          account,
-          subscription,
-          meta,
-          pm,
-        );
-        return "created";
-      }
-      const other = (e as NostrPushError).body?.id;
-      if (
-        attempt === 0 &&
-        isPushError(e, 409, "endpoint_exists") &&
-        typeof other === "string" &&
-        other !== sub
-      ) {
-        // Bearer if we hold its record; otherwise NIP-98 (start-up: NeedsSignerError).
-        await client.remove(other);
-        continue;
-      }
-      throw e;
+      await createAndAdopt(env, client, prefs, account, subscription, meta, pm);
+      return "created";
     }
+    throw e;
   }
+  const { attention: _done, ...rest } = prefs;
+  if (
+    !commit(env, epochOf(prefs), {
+      ...rest,
+      endpoint: subscription.endpoint,
+      vapidPublicKey: meta.vapid_public_key,
+    })
+  ) {
+    throw new PushFlowError("cancelled");
+  }
+  return "replaced";
 };
 
 // ---------------------------------------------------------------------------
@@ -865,39 +847,44 @@ const upkeep = async (
     );
   }
 
-  const { failed } = await client.reconcile({ subscription });
-  if (!failed.includes(rec.sub)) {
+  const { failures, removed } = await client.reconcile({
+    subscription,
+    pubkey: account,
+    vapidPublicKey: meta.vapid_public_key,
+  });
+  const failure = failures.find((f) => f.id === rec.sub);
+  if (!failure && !removed.includes(rec.sub)) {
     return "reconciled";
   }
-  try {
-    await client.renew(rec.sub);
-    return "reconciled";
-  } catch (e) {
-    if (isPushError(e, 404) || isPushError(e, 401, "invalid_token")) {
-      if (!canSign) {
-        throw new NeedsSignerError();
-      }
-      await createAndAdopt(env, client, prefs, account, subscription, meta, pm);
-      return "created";
-    }
-    if (isPushError(e, 409, "gone")) {
-      // The push endpoint itself is dead: get a new one, then move the subscription.
-      await checkAccount();
-      await (await pm.getSubscription())?.unsubscribe();
-      ({ subscription } = await subscribeWithKey(pm, meta.vapid_public_key));
-      return replaceOrCreate(
-        env,
-        client,
-        prefs,
-        account,
-        subscription,
-        meta,
-        pm,
-        canSign,
-      );
-    }
-    // Offline, 5xx, rate limits: try again on the next start.
-    env.log?.("push: renew deferred", safeError(e));
-    return "deferred";
+  // No failure but `removed`: another subscription holds the endpoint and ours was dropped.
+  const e = failure?.error;
+  if (e instanceof NeedsSignerError) {
+    throw e;
   }
+  if (!failure || isPushError(e, 404) || isPushError(e, 401, "invalid_token")) {
+    if (!canSign) {
+      throw new NeedsSignerError();
+    }
+    await createAndAdopt(env, client, prefs, account, subscription, meta, pm);
+    return "created";
+  }
+  if (isPushError(e, 409, "gone")) {
+    // The push endpoint itself is dead: get a new one, then move the subscription.
+    await checkAccount();
+    await (await pm.getSubscription())?.unsubscribe();
+    ({ subscription } = await subscribeWithKey(pm, meta.vapid_public_key));
+    return replaceOrCreate(
+      env,
+      client,
+      prefs,
+      account,
+      subscription,
+      meta,
+      pm,
+      canSign,
+    );
+  }
+  // Offline, 5xx, rate limits: try again on the next start.
+  env.log?.("push: renew deferred", safeError(e));
+  return "deferred";
 };

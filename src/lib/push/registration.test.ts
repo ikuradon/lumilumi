@@ -4,6 +4,7 @@ import {
   NostrPushClient,
   NostrPushError,
   type RecordStore,
+  SignerMismatchError,
 } from "@nostr-push/sdk";
 import { finalizeEvent, generateSecretKey } from "nostr-tools";
 import { beforeEach, describe, expect, it } from "vitest";
@@ -391,7 +392,6 @@ describe("start-up upkeep", () => {
       const old = prefs().sub!;
       c.gw.subs.delete(old);
       c.now += 2 * DAY;
-      // reconcile's renew and the follow-up renew both fail
       c.gw.override(
         `POST /subscriptions/${old}/renew`,
         { status, body: { error: code } },
@@ -400,6 +400,10 @@ describe("start-up upkeep", () => {
       c.gw.calls.length = 0;
       expect((await upkeep()).outcome).toBe("needs-attention");
       expect(c.gw.calls.includes("POST /subscriptions")).toBe(false);
+      // reconcile's failure carries the status: no second renew
+      expect(
+        c.gw.calls.filter((k) => k === `POST /subscriptions/${old}/renew`),
+      ).toHaveLength(1);
       expect(await repair()).toBe("created");
       await upkeep();
       expect(prefs().sub).not.toBe(old);
@@ -487,7 +491,7 @@ describe("start-up upkeep", () => {
     expect((await current()).map((x) => x.sub)).toEqual([prefs().sub]);
   });
 
-  it("replace 409 endpoint_exists (other id needs NIP-98): attention, then repair", async () => {
+  it("replace 409 endpoint_exists (other id unknown here): attention, then repair adopts it", async () => {
     await enable();
     const sub = prefs().sub!;
     const key = new Uint8Array(c.pm.subscription!.options.applicationServerKey);
@@ -496,10 +500,11 @@ describe("start-up upkeep", () => {
     const other = c.gw.seed(c.signer.pubkey, c.pm.subscription!.endpoint);
     expect((await upkeep()).outcome).toBe("needs-attention");
     expect(c.gw.subs.has(other.settings.id)).toBe(true);
-    expect(await repair()).toBe("replaced");
-    expect(c.gw.calls).toContain(`DELETE /subscriptions/${other.settings.id}`);
-    expect(c.gw.subs.has(other.settings.id)).toBe(false);
-    expect(c.gw.subs.get(sub)!.endpoint).toBe(c.pm.subscription!.endpoint);
+    // The create for the endpoint answers with the other id; the stale record is deleted.
+    expect(await repair()).toBe("created");
+    expect(prefs().sub).toBe(other.settings.id);
+    expect(c.gw.subs.has(sub)).toBe(false);
+    expect((await current()).map((x) => x.sub)).toEqual([other.settings.id]);
   });
 
   it("errors never escape", async () => {
@@ -600,6 +605,9 @@ describe("pushErrorText", () => {
     expect(pushErrorText(new NostrPushError(403, { error: "closed" }))).toEqual(
       { key: "push.error.gateway", params: { status: "403", code: "closed" } },
     );
+    expect(
+      pushErrorText(new SignerMismatchError("a".repeat(64), "b".repeat(64))),
+    ).toEqual({ key: "push.error.account" });
     expect(pushErrorText(new Error("secret body"))).toEqual({
       key: "push.error.generic",
       params: { message: "Error" },
