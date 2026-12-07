@@ -320,13 +320,33 @@ export class FakePushManager implements PushManagerLike {
   subscription: FakePushSubscription | null = null;
   /** Calls of `getSubscription` and `subscribe`. */
   calls = 0;
+  /** Calls of `subscribe` only. */
+  subscribes = 0;
   #n = 0;
+  #hold: Promise<void> | undefined;
+  #arrived: (() => void) | undefined;
+
+  /** Holds the next `subscribe` (before it creates anything) until `release()`. */
+  holdSubscribe(): { reached: Promise<void>; release: () => void } {
+    let release = () => {};
+    this.#hold = new Promise<void>((r) => (release = r));
+    const reached = new Promise<void>((r) => (this.#arrived = r));
+    return { reached, release };
+  }
+
   async getSubscription() {
     this.calls++;
     return this.subscription;
   }
   async subscribe(opts: { applicationServerKey: Uint8Array<ArrayBuffer> }) {
     this.calls++;
+    this.subscribes++;
+    const hold = this.#hold;
+    if (hold) {
+      this.#hold = undefined;
+      this.#arrived?.();
+      await hold;
+    }
     this.subscription = new FakePushSubscription(
       `https://push.example.net/send/${++this.#n}`,
       opts.applicationServerKey,

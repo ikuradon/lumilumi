@@ -22,6 +22,8 @@ import {
   subscribeWithKey,
   UnsupportedGatewayError,
 } from "@nostr-push/sdk";
+import { ERROR_CODES } from "@nostr-push/protocol";
+import { type Event as SignedEvent, verifyEvent } from "nostr-tools";
 import {
   adoptSettings,
   advertisedOnly,
@@ -35,6 +37,7 @@ import {
 export type PushClient = Pick<
   NostrPushClient,
   | "origin"
+  | "signer"
   | "metadata"
   | "api"
   | "pubkey"
@@ -118,6 +121,34 @@ export const promptFreeSigner = (account: string): Nip07Signer => ({
   },
 });
 
+/**
+ * The app signer bound to one account: `getPublicKey` refuses (`account`) when the live
+ * signer is another account, and every signed event (NIP-98) is checked to be a valid
+ * event of `account` before it is used. A signer switch after Load can then never create
+ * or change a registration for another account.
+ */
+export const boundSigner = (
+  signer: Nip07Signer,
+  account: string,
+): Nip07Signer => ({
+  getPublicKey: async () => {
+    if ((await signer.getPublicKey()) !== account) {
+      throw new PushFlowError("account");
+    }
+    return account;
+  },
+  signEvent: async (template) => {
+    const event = await signer.signEvent(template);
+    if (
+      event?.pubkey !== account ||
+      !verifyEvent(structuredClone(event) as SignedEvent)
+    ) {
+      throw new PushFlowError("account");
+    }
+    return event;
+  },
+});
+
 const FLOW_ERROR_KEYS: Record<PushFlowError["reason"], string> = {
   permission: "push.error.permission",
   account: "push.error.account",
@@ -126,8 +157,11 @@ const FLOW_ERROR_KEYS: Record<PushFlowError["reason"], string> = {
   cancelled: "push.error.cancelled",
 };
 
+const KNOWN_CODES: ReadonlySet<string> = new Set(ERROR_CODES);
+
+/** A NIP-WP error code, or "" for anything else (never gateway-chosen text). */
 const safeCode = (code: string | undefined): string =>
-  code && /^[a-z0-9_]{1,40}$/.test(code) ? code : "";
+  code && KNOWN_CODES.has(code) ? code : "";
 
 /** Operation-safe error summary for logs: never bodies, messages or objects. */
 export const safeError = (e: unknown): string => {
@@ -240,6 +274,38 @@ const retireAccounts = async (
   }
 };
 
+/** Unsubscribes the browser unless a current record (another account) still uses it. */
+const unsubscribeIfUnused = async (env: PushEnv): Promise<void> => {
+  if ((await env.store.listRecords()).some((r) => !r.retired)) {
+    return;
+  }
+  try {
+    const pm = await env.pushManager();
+    await (await pm.getSubscription())?.unsubscribe();
+  } catch (e) {
+    env.log?.("push: unsubscribe failed", safeError(e));
+  }
+};
+
+/**
+ * Retires every current record of `accounts`, bearer-deletes the retired records (failed
+ * deletes are retried on every start) and drops an unused browser subscription. Returns
+ * how many deletes are still pending.
+ */
+const dropAccounts = async (
+  env: PushEnv,
+  accounts: ReadonlySet<string>,
+): Promise<number> => {
+  await retireAccounts(env.store, accounts);
+  let pending = 0;
+  try {
+    pending = await retryRetiredDeletes(env.store, env.fetch);
+  } finally {
+    await unsubscribeIfUnused(env);
+  }
+  return pending;
+};
+
 /**
  * Create (or re-create), retire older records and adopt the gateway's stored settings.
  * If a disable happened meanwhile, the new registration is retired and nothing is saved.
@@ -283,7 +349,9 @@ const createAndAdopt = async (
     result.settings,
   );
   if (!commit(env, epoch, next, requireEnabled)) {
-    await retireAccounts(env.store, new Set([account]));
+    // Disabled meanwhile: take the new registration down at once (bearer delete) and
+    // drop the browser subscription unless another account still uses it.
+    await dropAccounts(env, new Set([account]));
     throw new PushFlowError("cancelled");
   }
   await retireOthers(env.store, api, account, result.settings.id);
@@ -379,7 +447,9 @@ export const prepareGateway = async (
   input: string,
   account: string,
 ): Promise<PreparedGateway> => {
-  const client = env.client(input.trim());
+  const plain = env.client(input.trim());
+  // Bound to the confirmed account for everything Enable does later with it.
+  const client = env.client(input.trim(), boundSigner(plain.signer, account));
   const meta = await client.metadata(true);
   if ((await client.pubkey()) !== account) {
     throw new PushFlowError("account");
@@ -405,8 +475,10 @@ export interface EnableInput {
   prepared: PreparedGateway | undefined;
   /** The URL field now (must still be the loaded gateway). */
   gatewayInput: string;
-  /** The logged-in account (`lumiSetting.value.pubkey`). */
+  /** The logged-in account (`lumiSetting.value.pubkey`) when Enable was tapped. */
   account: string;
+  /** The logged-in account now (re-checked across every await; default: `account`). */
+  currentAccount?: () => string;
   categories?: string[];
   requestPermission: () => Promise<string>;
 }
@@ -414,48 +486,81 @@ export interface EnableInput {
 /**
  * Enable on a user tap (GUIDE §4 order): permission → push subscription → create, with the
  * client, metadata and push manager prepared by Load (nothing fetched before `subscribe`).
+ *
+ * Bound to the moment of the tap: right before the push manager is touched and again under
+ * the lock before create, the prefs epoch must be unchanged (no Disable since the tap), the
+ * logged-in account must still be the prepared one and the live signer must still be that
+ * account (the prepared client's signer is `boundSigner`, so create cannot sign for anyone
+ * else). A browser subscription made for a refused Enable is dropped again, and a create
+ * that lands after a Disable is deleted at the gateway before `cancelled` is thrown.
  */
 export const enablePush = async (
   env: PushEnv,
   input: EnableInput,
 ): Promise<{ prefs: PushPrefs; settings: Settings }> => {
   const { prepared } = input;
-  if (!isPreparedFor(env, prepared, input.gatewayInput, input.account)) {
+  const sameAccount = (): boolean =>
+    isPreparedFor(env, prepared, input.gatewayInput, input.account) &&
+    (input.currentAccount?.() ?? input.account) === prepared.account;
+  if (!sameAccount() || !prepared) {
     throw new PushFlowError("stale");
   }
   const epoch = epochOf(loadPushPrefs(env.storage));
+  /** Throws unless the tap still stands: no Disable, same account, same live signer. */
+  const stillValid = async (): Promise<void> => {
+    if (epochOf(loadPushPrefs(env.storage)) !== epoch) {
+      throw new PushFlowError("cancelled");
+    }
+    if (!sameAccount()) {
+      throw new PushFlowError("stale");
+    }
+    await prepared.client.pubkey(); // boundSigner: "account" for another signer
+    if (epochOf(loadPushPrefs(env.storage)) !== epoch) {
+      throw new PushFlowError("cancelled");
+    }
+  };
   if ((await input.requestPermission()) !== "granted") {
     throw new PushFlowError("permission");
   }
+  await stillValid();
   const { subscription } = await subscribeWithKey(
     prepared.pushManager,
     prepared.meta.vapid_public_key,
   );
   return lockOf(env)(async () => {
-    const base: PushPrefs = {
-      enabled: true,
-      gateway: prepared.origin,
-      account: input.account,
-      epoch,
-      ...(input.categories
-        ? {
-            categories: advertisedOnly(
-              input.categories,
-              prepared.meta.preferences.categories,
-            ),
-          }
-        : {}),
-    };
-    const { prefs, result } = await createAndAdopt(
-      env,
-      prepared.client,
-      base,
-      input.account,
-      subscription,
-      prepared.meta,
-      false,
-    );
-    return { prefs, settings: result.settings };
+    try {
+      await stillValid();
+      const base: PushPrefs = {
+        enabled: true,
+        gateway: prepared.origin,
+        account: input.account,
+        epoch,
+        ...(input.categories
+          ? {
+              categories: advertisedOnly(
+                input.categories,
+                prepared.meta.preferences.categories,
+              ),
+            }
+          : {}),
+      };
+      const { prefs, result } = await createAndAdopt(
+        env,
+        prepared.client,
+        base,
+        input.account,
+        subscription,
+        prepared.meta,
+        false,
+      );
+      return { prefs, settings: result.settings };
+    } catch (e) {
+      if (e instanceof PushFlowError) {
+        // Refused (or cancelled) after subscribe: no browser subscription left behind.
+        await unsubscribeIfUnused(env);
+      }
+      throw e;
+    }
   });
 };
 
@@ -479,20 +584,9 @@ export const disablePush = async (
   const accounts = new Set(
     [prefs.account, account].filter((a): a is string => !!a),
   );
-  return lockOf(env)(async () => {
-    await retireAccounts(env.store, accounts);
-    const pendingDeletes = await retryRetiredDeletes(env.store, env.fetch);
-    const others = (await env.store.listRecords()).some((r) => !r.retired);
-    if (!others) {
-      try {
-        const pm = await env.pushManager();
-        await (await pm.getSubscription())?.unsubscribe();
-      } catch (e) {
-        env.log?.("push: unsubscribe failed", safeError(e));
-      }
-    }
-    return { pendingDeletes };
-  });
+  return lockOf(env)(async () => ({
+    pendingDeletes: await dropAccounts(env, accounts),
+  }));
 };
 
 const currentClient = (

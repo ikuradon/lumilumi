@@ -5,10 +5,13 @@ import {
   NostrPushError,
   type RecordStore,
 } from "@nostr-push/sdk";
+import { finalizeEvent, generateSecretKey } from "nostr-tools";
 import { beforeEach, describe, expect, it } from "vitest";
 import { loadPushPrefs, type PushPrefs, savePushPrefs } from "./prefs";
 import {
+  boundSigner,
   disablePush,
+  localLock,
   editCategories,
   enablePush,
   isPreparedFor,
@@ -604,6 +607,10 @@ describe("pushErrorText", () => {
       detail: "echoed request",
     } as never);
     expect(safeError(e)).toBe("gateway 400");
+    // well-formed but not a NIP-WP code: dropped too
+    const odd = new NostrPushError(400, { error: "call_support_now" } as never);
+    expect(safeError(odd)).toBe("gateway 400");
+    expect(pushErrorText(odd).params).toEqual({ status: "400", code: "" });
     expect(pushErrorText(e).params).toEqual({ status: "400", code: "" });
     expect(safeError(new TypeError("token abc"))).toBe("TypeError");
     expect(safeError({ token: "x" })).toBe("unknown");
@@ -677,5 +684,202 @@ describe("disable while another operation is in flight", () => {
     await expect(reading).rejects.toMatchObject({ reason: "cancelled" });
     await disabling;
     await settle();
+  });
+});
+
+/** A deferred value (resolved by the test). */
+const deferred = <T>() => {
+  let resolve: (v: T) => void = () => {};
+  const promise = new Promise<T>((r) => (resolve = r));
+  return { promise, resolve };
+};
+
+describe("Enable resuming after a completed Disable (M1)", () => {
+  const settle = async () => {
+    expect(prefs()).toMatchObject({ enabled: false });
+    expect(await current()).toEqual([]);
+    expect(c.gw.subs.size).toBe(0);
+    expect(c.pm.subscription).toBeNull();
+  };
+
+  const startEnable = async (
+    requestPermission: () => Promise<string> = async () => "granted",
+  ) =>
+    enablePush(c.env, {
+      prepared: await prepare(),
+      gatewayInput: c.gw.origin,
+      account: c.signer.pubkey,
+      categories: ["reply"],
+      requestPermission,
+    });
+
+  it("held at permission: no subscribe and no create", async () => {
+    const permission = deferred<string>();
+    const enabling = startEnable(() => permission.promise);
+    await new Promise((r) => setTimeout(r, 0));
+    await disablePush(c.env, c.signer.pubkey); // fully done before Enable resumes
+    permission.resolve("granted");
+    await expect(enabling).rejects.toMatchObject({ reason: "cancelled" });
+    expect(c.pm.subscribes).toBe(0);
+    expect(gatewayCalls()).toEqual([]);
+    await settle();
+  });
+
+  it("held at PushManager.subscribe: the new subscription is dropped, no create", async () => {
+    const held = c.pm.holdSubscribe();
+    const enabling = startEnable();
+    await held.reached;
+    await disablePush(c.env, c.signer.pubkey);
+    held.release();
+    await expect(enabling).rejects.toMatchObject({ reason: "cancelled" });
+    expect(c.pm.subscribes).toBe(1);
+    expect(gatewayCalls()).toEqual([]);
+    await settle();
+  });
+
+  it("a create that lands after Disable (tab without Web Locks) is deleted by Enable", async () => {
+    const held = c.gw.hold("POST /subscriptions");
+    const enabling = startEnable();
+    await held.reached;
+    // Another tab with its own lock: Disable finishes while the create is in flight.
+    await disablePush({ ...c.env, lock: localLock() }, c.signer.pubkey);
+    expect(prefs().enabled).toBe(false);
+    held.release();
+    await expect(enabling).rejects.toMatchObject({ reason: "cancelled" });
+    expect(c.gw.calls.filter((k) => k.startsWith("DELETE "))).toHaveLength(1);
+    await settle();
+  });
+
+  it("another account's current record keeps the browser subscription", async () => {
+    // Another account registered on this browser earlier (current record, same endpoint).
+    const other = testSigner();
+    const mine = c.signer;
+    c.signer = other;
+    await enable();
+    const otherEndpoint = c.pm.subscription?.endpoint;
+    c.signer = mine;
+    const held = c.gw.hold("POST /subscriptions");
+    const enabling = startEnable();
+    await held.reached;
+    // A Disable elsewhere bumped the epoch; mine lands afterwards.
+    savePushPrefs(c.storage, { ...prefs(), epoch: (prefs().epoch ?? 0) + 1 });
+    held.release();
+    await expect(enabling).rejects.toMatchObject({ reason: "cancelled" });
+    expect(c.gw.calls.filter((k) => k.startsWith("DELETE "))).toHaveLength(1);
+    expect(c.pm.subscription?.endpoint).toBe(otherEndpoint);
+    expect((await current()).map((r) => r.to)).toEqual([other.pubkey]);
+    expect([...c.gw.subs.values()].map((x) => x.pubkey)).toEqual([
+      other.pubkey,
+    ]);
+  });
+});
+
+describe("Enable is bound to the confirmed account (M2)", () => {
+  const nothingRegistered = async () => {
+    expect(c.gw.calls.filter((k) => k.startsWith("POST "))).toEqual([]);
+    expect(c.gw.subs.size).toBe(0);
+    expect(await current()).toEqual([]);
+    expect(prefs().enabled).toBe(false);
+    expect(c.pm.subscription).toBeNull();
+  };
+
+  const enableWith = (
+    prepared: Awaited<ReturnType<typeof prepare>>,
+    requestPermission: () => Promise<string> = async () => "granted",
+    currentAccount?: () => string,
+  ) =>
+    enablePush(c.env, {
+      prepared,
+      gatewayInput: c.gw.origin,
+      account: prepared.account,
+      ...(currentAccount ? { currentAccount } : {}),
+      categories: ["reply", "dm"],
+      requestPermission,
+    });
+
+  it("signer switched after Load (selected account unchanged): refused before PushManager", async () => {
+    const prepared = await prepare();
+    c.signer = testSigner(); // nostr-login switched; lumiSetting still the old account
+    await expect(enableWith(prepared)).rejects.toMatchObject({
+      reason: "account",
+    });
+    expect(c.pm.subscribes).toBe(0);
+    await nothingRegistered();
+  });
+
+  it("signer switched while the permission prompt is open: no subscribe", async () => {
+    const prepared = await prepare();
+    const permission = deferred<string>();
+    const enabling = enableWith(prepared, () => permission.promise);
+    await new Promise((r) => setTimeout(r, 0));
+    c.signer = testSigner();
+    permission.resolve("granted");
+    await expect(enabling).rejects.toMatchObject({ reason: "account" });
+    expect(c.pm.subscribes).toBe(0);
+    await nothingRegistered();
+  });
+
+  it("signer switched during subscribe: no create, the subscription is dropped", async () => {
+    const prepared = await prepare();
+    const held = c.pm.holdSubscribe();
+    const enabling = enableWith(prepared);
+    await held.reached;
+    c.signer = testSigner();
+    held.release();
+    await expect(enabling).rejects.toMatchObject({ reason: "account" });
+    await nothingRegistered();
+  });
+
+  it("logged-in account changed during Enable: refused", async () => {
+    const prepared = await prepare();
+    let now = prepared.account;
+    const permission = deferred<string>();
+    const enabling = enableWith(
+      prepared,
+      () => permission.promise,
+      () => now,
+    );
+    await new Promise((r) => setTimeout(r, 0));
+    now = testSigner().pubkey;
+    permission.resolve("granted");
+    await expect(enabling).rejects.toMatchObject({ reason: "stale" });
+    expect(c.pm.subscribes).toBe(0);
+    await nothingRegistered();
+  });
+
+  it("a signer that reports the account but signs as another is refused before sending", async () => {
+    const prepared = await prepare();
+    const account = c.signer.pubkey;
+    const otherSk = generateSecretKey();
+    c.signer = {
+      pubkey: account,
+      getPublicKey: async () => account,
+      signEvent: async (t) => finalizeEvent(t, otherSk),
+    };
+    await expect(enableWith(prepared)).rejects.toMatchObject({
+      reason: "account",
+    });
+    await nothingRegistered();
+  });
+
+  it("boundSigner checks the key and the signature of every signed event", async () => {
+    const a = testSigner();
+    const bound = boundSigner(a, a.pubkey);
+    const t = { kind: 27235, tags: [], content: "", created_at: 1 };
+    expect(await bound.getPublicKey()).toBe(a.pubkey);
+    expect((await bound.signEvent(t)).pubkey).toBe(a.pubkey);
+    const forged = boundSigner(
+      {
+        ...a,
+        signEvent: async (x) => ({ ...(await a.signEvent(x)), content: "x" }),
+      },
+      a.pubkey,
+    );
+    await expect(forged.signEvent(t)).rejects.toMatchObject({
+      reason: "account",
+    });
+    await expect(
+      boundSigner(testSigner(), a.pubkey).getPublicKey(),
+    ).rejects.toMatchObject({ reason: "account" });
   });
 });
