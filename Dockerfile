@@ -3,6 +3,8 @@ FROM node:22.16.0-alpine
 WORKDIR /app
 
 COPY package*.json ./
+# file: 依存（vendor/nostr-push の tarball）を npm install より先にコピーする
+COPY vendor ./vendor
 
 RUN npm install -g npm@10.9.2
 # プロジェクトの依存関係をインストールする
