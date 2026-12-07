@@ -591,7 +591,10 @@ describe("start-up upkeep", () => {
       categories: ["dm", "mention"],
     });
     expect((await upkeep()).outcome).toBe("needs-attention");
-    // The adoption PATCH and Repair's own retry both fail.
+    // The SDK flagged our record: Repair goes through reconcile's re-create. Its carry
+    // PATCH, the app's category PATCH and Repair's own retry all fail.
+    expect((await current())[0].endpointNeedsUpdate).toBe(true);
+    c.gw.override("PATCH", { status: 503 });
     c.gw.override("PATCH", { status: 503 });
     c.gw.override("PATCH", { status: 503 });
     await expect(repair()).rejects.toMatchObject({ status: 503 });
@@ -665,6 +668,86 @@ describe("start-up upkeep", () => {
     expect(prefs().sub).toBe(other.settings.id);
     expect(c.gw.subs.has(sub)).toBe(false);
     expect((await current()).map((x) => x.sub)).toEqual([other.settings.id]);
+  });
+
+  /** The browser moved to a new endpoint and the Service Worker could not replace it. */
+  const swCouldNotReplace = async () => {
+    const key = new Uint8Array(c.pm.subscription!.options.applicationServerKey);
+    await c.pm.subscription!.unsubscribe();
+    await c.pm.subscribe({ applicationServerKey: key });
+    for (const r of await current()) {
+      await c.store.putRecord({ ...r, endpointNeedsUpdate: true });
+    }
+  };
+
+  it("flagged endpoint: reconcile moves it at start-up (bearer, no signer)", async () => {
+    await enable(["reply"]);
+    const sub = prefs().sub!;
+    await swCouldNotReplace();
+    expect((await upkeep()).outcome).toBe("replaced");
+    expect(prefs()).toMatchObject({
+      sub,
+      endpoint: c.pm.subscription!.endpoint,
+    });
+    expect(c.gw.subs.get(sub)!.endpoint).toBe(c.pm.subscription!.endpoint);
+    expect((await current())[0].endpointNeedsUpdate).toBeFalsy();
+    expect((await upkeep()).outcome).toBe("reconciled");
+  });
+
+  for (const [name, generation] of [
+    ["applied", 1],
+    ["kept", 3],
+  ] as const) {
+    it(`flagged endpoint held by an unknown subscription (${name}): attention, then Repair adopts the re-create with the user's categories`, async () => {
+      await enable(["reply"]);
+      const sub = prefs().sub!;
+      await swCouldNotReplace();
+      const other = c.gw.seed(c.signer.pubkey, c.pm.subscription!.endpoint, {
+        categories: ["dm", "mention"],
+      });
+      other.settings.generation = generation;
+      expect((await upkeep()).outcome).toBe("needs-attention");
+      expect(prefs()).toMatchObject({ sub, attention: "repair" });
+      const posts = () =>
+        c.gw.calls.filter((k) => k === "POST /subscriptions").length;
+      const before = posts();
+      expect(await repair()).toBe("created");
+      expect(posts() - before).toBe(1); // reconcile's re-create only
+      expect(prefs()).toMatchObject({
+        sub: other.settings.id,
+        endpoint: c.pm.subscription!.endpoint,
+        categories: ["reply"],
+      });
+      expect(prefs().attention).toBeUndefined();
+      expect(prefs().categoriesPending).toBeUndefined();
+      expect(
+        c.gw.subs.get(other.settings.id)!.settings.preferences.categories,
+      ).toEqual(["reply"]);
+      expect(c.gw.subs.has(sub)).toBe(false);
+      expect((await current()).map((x) => x.sub)).toEqual([other.settings.id]);
+      expect((await upkeep()).outcome).toBe("reconciled");
+    });
+  }
+
+  it("flagged endpoint re-created but the category PATCH fails: adopted with the categories pending", async () => {
+    await enable(["reply"]);
+    await swCouldNotReplace();
+    const other = c.gw.seed(c.signer.pubkey, c.pm.subscription!.endpoint, {
+      categories: ["dm", "mention"],
+    });
+    other.settings.generation = 3; // the SDK keeps its settings; the app's PATCH fails
+    c.gw.override("PATCH", { status: 503 });
+    c.gw.override("PATCH", { status: 503 });
+    await expect(repair()).rejects.toMatchObject({ status: 503 });
+    expect(prefs()).toMatchObject({
+      sub: other.settings.id,
+      categories: ["reply"],
+      categoriesPending: true,
+    });
+    expect(await repair()).toBe("reconciled");
+    expect(
+      c.gw.subs.get(other.settings.id)!.settings.preferences.categories,
+    ).toEqual(["reply"]);
   });
 
   it("errors never escape", async () => {

@@ -346,11 +346,69 @@ const stillSubscribed = async (
 };
 
 /**
- * Create (or re-create) and adopt the gateway's stored settings; when the gateway answers
- * with another subscription than `prefs.sub`, the user's categories are applied to it. Once
- * the gateway accepted the create, a failed categories step (the SDK's `incomplete`, or that
- * PATCH) does not fail it: the subscription is saved with the user's categories marked
- * `categoriesPending` for Repair. The SDK's `create` retires
+ * Saves `settings` (the subscription the gateway now holds for `subscription`) in the
+ * prefs. The user's categories win: when the gateway answered with another subscription
+ * than `prefs.sub` (it already held the endpoint) they are PATCHed onto it rather than its
+ * own adopted (DM included). Categories the gateway may not hold (`settingsIncomplete`, or
+ * that PATCH failed) are saved marked `categoriesPending` for Repair. If a disable happened
+ * meanwhile, the registration is deleted again and `cancelled` is thrown.
+ */
+const adoptSubscription = async (
+  env: PushEnv,
+  client: PushClient,
+  prefs: PushPrefs,
+  account: string,
+  subscription: PushSubscriptionJson,
+  meta: GatewayMetadata,
+  adopted: Settings,
+  settingsIncomplete: boolean,
+  requireEnabled = true,
+): Promise<{ prefs: PushPrefs; settings: Settings }> => {
+  const epoch = epochOf(prefs);
+  const categories = prefs.categories
+    ? advertisedOnly(prefs.categories, meta.preferences.categories)
+    : undefined;
+  let settings = adopted;
+  let pending = false;
+  if (categories && categoryChange(settings, categories)) {
+    if (settingsIncomplete) {
+      pending = true;
+    } else if (prefs.sub && settings.id !== prefs.sub) {
+      try {
+        settings = await client.modify(settings.id, (cur) =>
+          categoryChange(cur, categories),
+        );
+      } catch (e) {
+        env.log?.("push: categories left for Repair", safeError(e));
+        pending = true;
+      }
+    }
+  }
+  const { attention: _done, categoriesPending: _was, ...rest } = prefs;
+  const base: PushPrefs = {
+    ...rest,
+    gateway: client.origin,
+    account,
+    endpoint: subscription.endpoint,
+    vapidPublicKey: meta.vapid_public_key,
+  };
+  const next: PushPrefs =
+    pending && categories
+      ? { ...base, sub: settings.id, categories, categoriesPending: true }
+      : adoptSettings(base, settings);
+  if (!commit(env, epoch, next, requireEnabled)) {
+    // Disabled meanwhile: take the new registration down at once (bearer delete) and
+    // drop the browser subscription unless another account still uses it.
+    await dropAccounts(env, new Set([account]));
+    throw new PushFlowError("cancelled");
+  }
+  return { prefs: next, settings };
+};
+
+/**
+ * Create (or re-create) and adopt the result with `adoptSubscription`. Once the gateway
+ * accepted the create, a failed follow-up (the SDK's `incomplete`) does not fail it: the
+ * categories it could not set stay pending. The SDK's `create` retires
  * the account's older records at this gateway and deletes them (leftovers are retried by
  * `retryRetiredDeletes`).
  * Before sending, under the caller's lock: the client's account is re-checked (a bound
@@ -369,7 +427,6 @@ const createAndAdopt = async (
   pm: PushManagerLike,
   requireEnabled = true,
 ): Promise<{ prefs: PushPrefs; result: CreateResult }> => {
-  const epoch = epochOf(prefs);
   if ((await client.pubkey()) !== account) {
     throw new PushFlowError("account");
   }
@@ -392,49 +449,19 @@ const createAndAdopt = async (
         }
       : {}),
   });
-  let { settings } = result;
   // From here on the record is stored (its token is the only one that works): nothing below
-  // fails the create. Categories the gateway may not hold stay pending for Repair.
-  let pending = false;
-  if (categories && categoryChange(settings, categories)) {
-    if (result.incomplete.some((i) => i.stage === "settings")) {
-      // The SDK's PATCH of a lost create's differences failed (or its outcome is unknown).
-      pending = true;
-    } else if (prefs.sub && settings.id !== prefs.sub) {
-      // The gateway answered with another subscription of this account (it already held the
-      // endpoint): keep the user's categories rather than adopting its (DM included).
-      try {
-        settings = await client.modify(settings.id, (cur) =>
-          categoryChange(cur, categories),
-        );
-      } catch (e) {
-        env.log?.("push: categories left for Repair", safeError(e));
-        pending = true;
-      }
-    }
-  }
-  const { attention: _done, categoriesPending: _was, ...rest } = prefs;
-  const base: PushPrefs = {
-    ...rest,
-    gateway: client.origin,
+  // fails the create.
+  const { prefs: next, settings } = await adoptSubscription(
+    env,
+    client,
+    prefs,
     account,
-    endpoint: subscription.endpoint,
-    vapidPublicKey: meta.vapid_public_key,
-  };
-  const next: PushPrefs = pending
-    ? {
-        ...base,
-        sub: settings.id,
-        categories: [...(categories as string[])],
-        categoriesPending: true,
-      }
-    : adoptSettings(base, settings);
-  if (!commit(env, epoch, next, requireEnabled)) {
-    // Disabled meanwhile: take the new registration down at once (bearer delete) and
-    // drop the browser subscription unless another account still uses it.
-    await dropAccounts(env, new Set([account]));
-    throw new PushFlowError("cancelled");
-  }
+    subscription,
+    meta,
+    result.settings,
+    result.incomplete.some((i) => i.stage === "settings"),
+    requireEnabled,
+  );
   return { prefs: next, result: { ...result, settings } };
 };
 
@@ -909,10 +936,13 @@ const upkeep = async (
   }
   await retireOthers(env.store, api, account, rec.sub);
 
+  // A record the Service Worker could not move (`endpointNeedsUpdate`) is repaired by
+  // reconcile below: PUT /endpoint, and after an `endpoint_exists` for an unknown
+  // subscription, a re-create carrying the record's last known preferences (`recreated`).
   if (
-    subscription.endpoint !== prefs.endpoint ||
-    meta.vapid_public_key !== prefs.vapidPublicKey ||
-    rec.endpointNeedsUpdate
+    !rec.endpointNeedsUpdate &&
+    (subscription.endpoint !== prefs.endpoint ||
+      meta.vapid_public_key !== prefs.vapidPublicKey)
   ) {
     return replaceOrCreate(
       env,
@@ -926,18 +956,52 @@ const upkeep = async (
     );
   }
 
-  const { failures, removed } = await client.reconcile({
+  const { failures, removed, repaired, recreated } = await client.reconcile({
     subscription,
     pubkey: account,
     vapidPublicKey: meta.vapid_public_key,
   });
+  const recreate = recreated.find((r) => r.from === rec.sub);
+  if (recreate) {
+    // Another subscription held the endpoint; the SDK's re-create adopted it and retired
+    // ours. Its preferences (applied, kept or none) give way to the user's categories.
+    await adoptSubscription(
+      env,
+      client,
+      prefs,
+      account,
+      subscription,
+      meta,
+      recreate.settings,
+      false,
+    );
+    return "created";
+  }
+  let moved = false;
+  if (repaired.includes(rec.sub)) {
+    const { attention: _done, ...rest } = prefs;
+    prefs = {
+      ...rest,
+      endpoint: subscription.endpoint,
+      vapidPublicKey: meta.vapid_public_key,
+    };
+    if (!commit(env, epochOf(prefs), prefs)) {
+      throw new PushFlowError("cancelled");
+    }
+    moved = true;
+  }
   const failure = failures.find((f) => f.id === rec.sub);
   if (!failure && !removed.includes(rec.sub)) {
-    return "reconciled";
+    return moved ? "replaced" : "reconciled";
   }
   // No failure but `removed`: another subscription holds the endpoint and ours was dropped.
   const e = failure?.error;
-  if (e instanceof NeedsSignerError) {
+  if (
+    e instanceof NeedsSignerError ||
+    e instanceof PushFlowError ||
+    e instanceof SignerMismatchError
+  ) {
+    // A re-create needed the signer (start-up), or it is another account now.
     throw e;
   }
   if (!failure || isPushError(e, 404) || isPushError(e, 401, "invalid_token")) {
