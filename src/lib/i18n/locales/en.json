@@ -534,7 +534,8 @@
       "locked": "Turn notifications off to change the gateway.",
       "name": "Gateway: {name}",
       "access": "Access: {access}",
-      "inUse": "This device already uses another gateway. Turn its notifications off first."
+      "inUse": "This device already uses another gateway. Turn its notifications off first.",
+      "unreachable": "The gateway of this device could not be reached. Reload the page to try again."
     },
     "categories": {
       "label": "Notify me about",
@@ -568,7 +569,7 @@
     },
     "permissionNeeded": "Notification permission is no longer granted. Turn notifications off and on again to re-enable them.",
     "otherAccount": "This device also receives notifications for another account. You can turn them on for this account too, or remove the other registration.",
-    "removeOther": "Remove registration",
+    "removeOther": "Remove registration of {npub}",
     "error": {
       "generic": "Something went wrong: {message}",
       "permission": "Notification permission was not granted.",

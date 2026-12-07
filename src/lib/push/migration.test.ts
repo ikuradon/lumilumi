@@ -122,25 +122,61 @@ describe("pilot users after the update", () => {
     push.dispose();
   });
 
-  it("a pilot user who turned notifications off keeps their categories, never DM", async () => {
+  it("a pilot user who turned notifications off: off, the prefs dropped", async () => {
     const c = setup();
+    // What the pilot's disable left.
     c.storage.setItem(
       LEGACY_PREFS_KEY,
-      JSON.stringify({
-        enabled: false,
-        account: c.signer.pubkey,
-        categories: ["mention", "dm", "bogus"],
-        epoch: 3,
-      }),
+      JSON.stringify({ enabled: false, gateway: c.gw.origin, epoch: 3 }),
     );
     const push = testPush(c);
     await push.setAccount(c.signer.pubkey);
     await push.start();
     expect(push.state.status).toBe("off");
+    expect(await importLegacyPrefs(push, c.storage)).toBe("dropped");
+    expect(c.storage.getItem(LEGACY_PREFS_KEY)).toBeNull();
+    expect(c.gw.calls).toEqual([]);
+    push.dispose();
+  });
+
+  it("an enabled pilot registration whose records are gone: its categories, never DM", async () => {
+    const c = setup();
+    await pilotEnable(c.gw, c.pm, c.store, c.signer, c.storage, [
+      "mention",
+      "dm",
+      "bogus",
+    ]);
+    // The site data of IndexedDB was cleared, localStorage kept.
+    const push = testPush({ ...c, store: new MemoryRecordStore() });
+    await push.setAccount(c.signer.pubkey);
+    await push.start();
+    expect(push.state.status).toBe("off");
+    const before = c.gw.calls.length;
     expect(await importLegacyPrefs(push, c.storage)).toBe("imported");
     expect(push.state.desired).toEqual({ categories: ["mention"], dm: false });
     expect(c.storage.getItem(LEGACY_PREFS_KEY)).toBeNull();
-    expect(c.gw.calls).toEqual([]); // nothing sent
+    expect(c.gw.calls.length).toBe(before); // nothing sent
+    push.dispose();
+  });
+
+  it("a pending category choice of an on account is not applied (documented loss)", async () => {
+    const c = setup();
+    await pilotEnable(c.gw, c.pm, c.store, c.signer, c.storage, ["reply"]);
+    const prefs = JSON.parse(c.storage.getItem(LEGACY_PREFS_KEY) ?? "{}");
+    c.storage.setItem(
+      LEGACY_PREFS_KEY,
+      JSON.stringify({
+        ...prefs,
+        categories: ["reply", "mention"],
+        categoriesPending: true,
+      }),
+    );
+    const push = testPush(c);
+    await push.setAccount(c.signer.pubkey);
+    await push.start();
+    expect(push.state.status).toBe("on");
+    expect(await importLegacyPrefs(push, c.storage)).toBe("dropped");
+    expect(push.state.desired?.categories).toEqual(["reply"]);
     push.dispose();
   });
 

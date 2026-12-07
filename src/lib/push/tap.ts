@@ -41,6 +41,27 @@ export const configuredReadRelays = (
 };
 
 /**
+ * The approved relays for a tap of `account`: the configured read relays of lumilumi's
+ * settings, and only while those settings are `account`'s (another account's are never
+ * approved for it).
+ */
+export const accountReadRelays = (
+  setting: {
+    pubkey: string;
+    useRelaySet?: string;
+    relays?: readonly { url: string; read?: boolean }[];
+  },
+  account: string,
+  kind10002Of: (pubkey: string) => { kind: number; tags: string[][] } | undefined,
+): string[] =>
+  setting.pubkey !== account
+    ? []
+    : configuredReadRelays(
+        setting,
+        setting.useRelaySet === "0" ? kind10002Of(account) : undefined,
+      );
+
+/**
  * Polls `read` until it gives relays (the app's settings and kind:10002 load after start-up)
  * or `timeoutMs` passed; then whatever it gives, possibly `[]` (the manager ends the tap with
  * `noRelays`).
@@ -85,4 +106,10 @@ export const clickRoute = (
     return { path: NOTIFICATIONS_PATH, toast: "failed" };
   }
   return { path: NOTIFICATIONS_PATH };
+};
+
+/** `npub1abcd…wxyz` for a hex public key (shown on buttons, not for routing). */
+export const shortNpub = (pubkey: string): string => {
+  const npub = nip19.npubEncode(pubkey);
+  return `${npub.slice(0, 9)}…${npub.slice(-4)}`;
 };

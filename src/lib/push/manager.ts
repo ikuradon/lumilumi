@@ -19,7 +19,7 @@ import { addToast } from "#lib/components/Elements/Toast.svelte";
 import { app, queryClient } from "#lib/stores/stores.ts";
 import { lumiSetting } from "#lib/stores/globalRunes.svelte.ts";
 import { getKind10002Key, STORAGE_KEYS } from "#lib/func/localStorageKeys.ts";
-import { clickRoute, configuredReadRelays, waitReadRelays } from "./tap";
+import { accountReadRelays, clickRoute, waitReadRelays } from "./tap";
 import { importLegacyPrefs } from "./legacyPrefs";
 import { nostrLoginPresence } from "./signerState";
 import { accountOf } from "./account";
@@ -54,33 +54,24 @@ const cachedKind10002 = (
   }
 };
 
-/**
- * The account's configured read relays (never the app's current default relays: they can
- * come from the URL as relay hints).
- */
-const accountReadRelays = (account: string): string[] => {
-  const setting = lumiSetting.value;
-  if (setting.pubkey !== account) {
-    return [];
-  }
-  return configuredReadRelays(
-    setting,
-    setting.useRelaySet === "0" ? cachedKind10002(account) : undefined,
-  );
-};
-
 const create = (): NostrPush => {
   const push = createNostrPush({
     // The SDK passes the verifier a copy of each event (nostr-tools caches on the object).
     verifier: verifyEvent,
     presence: nostrLoginPresence(),
     relays: (account) =>
-      waitReadRelays(() => accountReadRelays(account), RELAYS_TIMEOUT_MS),
+      waitReadRelays(
+        () => accountReadRelays(lumiSetting.value, account, cachedKind10002),
+        RELAYS_TIMEOUT_MS,
+      ),
     fetcher: rxNostrFetcher(() => get(app)?.rxNostr),
     clearTapFragment: (url) =>
       goto(url, { state: page.state, shallow: true, replace: true }),
     // Loaded lazily: the root layout forwards messages and the cold tap.
     listen: { serviceWorkerMessages: false, coldTap: false },
+    // A tap for another account than the (known) active one need not wait long: the
+    // settings load at start-up.
+    tapTimeouts: { account: 3_000 },
     log: (op, summary) => console.log(`push: ${op} ${summary}`),
   });
   push.onNotificationClick(async (click) => {
@@ -126,15 +117,41 @@ export const pushManager = (): NostrPush => {
   return instance;
 };
 
+let recheck: ReturnType<typeof setTimeout> | undefined;
+
 /** Tells the manager lumilumi's account (`lumiSetting.value.pubkey`). */
 export const syncPushAccount = (pubkey: string): void => {
+  clearTimeout(recheck);
   const account = accountOf(
     pubkey,
     localStorage.getItem(STORAGE_KEYS.LUMI_SETTINGS),
   );
   if (account !== undefined) {
     void pushManager().setAccount(account);
+  } else {
+    // Settings still loading, or a sign-out whose (debounced) save has not landed yet.
+    recheck = setTimeout(
+      () => syncPushAccount(lumiSetting.value.pubkey),
+      1_000,
+    );
   }
+};
+
+/**
+ * Why push cannot work here: `installRequired` (iOS Safari outside the Home Screen) or
+ * `unsupported`. `undefined` when it can.
+ */
+export const pushUnsupported = ():
+  | "installRequired"
+  | "unsupported"
+  | undefined => {
+  if (pushSupported()) {
+    return undefined;
+  }
+  return typeof window !== "undefined" &&
+    pushManager().getSnapshot().support === "installRequired"
+    ? "installRequired"
+    : "unsupported";
 };
 
 /** Starts the manager (prompt-free upkeep); idempotent, never throws. */

@@ -2,6 +2,7 @@
   import { onMount } from "svelte";
   import { t as _ } from "@konemono/svelte5-i18n";
   import type {
+    DmConsent,
     NostrPush,
     Outcome,
     PublicCategory,
@@ -9,12 +10,15 @@
   } from "@nostr-push/sdk/manager/core";
   import SettingsCard from "#lib/components/SettingsElements/SettingsCard.svelte";
   import { outcomeText, type OutcomeText } from "#lib/push/outcomeText.ts";
+  import { shortNpub } from "#lib/push/tap.ts";
 
   let push: NostrPush | undefined = $state.raw();
   let s: PushState | undefined = $state.raw();
-  let supported = $state(true);
+  let unsupported: "installRequired" | "unsupported" | undefined = $state();
   let gatewayInput = $state("");
-  let dmConsentOpen = $state(false);
+  /** The DM statements are shown: the consent token made when they were. */
+  let dmConsent: DmConsent | undefined = $state.raw();
+  let dmConsentOpen = $derived(!!dmConsent);
   /** An operation of this page is running. */
   let running = $state(false);
   let error: OutcomeText | undefined = $state();
@@ -30,14 +34,29 @@
     s?.desired?.categories ?? s?.applied?.categories ?? gateway?.categories ?? [],
   );
   let dmOn = $derived(s?.desired?.dm ?? s?.applied?.dm ?? false);
+  /** The field shows another gateway than the loaded one. */
+  let edited = $derived(!!gateway && gatewayInput.trim() !== gateway.origin);
+
+  // The statements were shown for an account and gateway: close them when either changes.
+  let consentFor = "";
+  $effect(() => {
+    const key = `${s?.account ?? ""} ${gateway?.origin ?? ""}`;
+    if (key !== consentFor) {
+      consentFor = key;
+      dmConsent = undefined;
+    }
+  });
 
   onMount(() => {
     let off = () => {};
     let unmounted = false;
     import("#lib/push/manager.ts").then((m) => {
-      const p = unmounted ? undefined : m.startPush();
+      if (unmounted) {
+        return;
+      }
+      const p = m.startPush();
       if (!p) {
-        supported = unmounted ? supported : false;
+        unsupported = m.pushUnsupported();
         return;
       }
       push = p;
@@ -87,7 +106,7 @@
 
   /** The URL was edited: forget the loaded gateway and a pending DM consent. */
   const onGatewayInput = () => {
-    dmConsentOpen = false;
+    dmConsent = undefined;
     push?.clearGateway();
   };
 
@@ -114,15 +133,18 @@
     const on = input.checked;
     input.checked = !on;
     if (on) {
-      dmConsentOpen = true;
+      dmConsent = push?.createDmConsent();
     } else {
       run((p) => p.setDm(false));
     }
   };
 
   const agreeDm = () => {
-    dmConsentOpen = false;
-    run((p) => p.setDm(p.createDmConsent()));
+    const consent = dmConsent;
+    dmConsent = undefined;
+    if (consent) {
+      run((p) => p.setDm(consent));
+    }
   };
 
   const enable = () => run((p) => p.enable());
@@ -141,9 +163,9 @@
 
 <div class="flex flex-col gap-4 mb-32">
   <SettingsCard title={$_("push.title")} desc={$_("push.description")}>
-    {#if !supported || s?.support === "unsupported"}
+    {#if unsupported === "unsupported" || s?.support === "unsupported"}
       <p>{$_("push.unsupported")}</p>
-    {:else if s?.support === "installRequired"}
+    {:else if unsupported === "installRequired" || s?.support === "installRequired"}
       <p>{$_("push.installRequired")}</p>
     {:else if !s || s.status === "loading"}
       <p>{$_("push.loading")}</p>
@@ -158,7 +180,8 @@
               <button
                 class="h-8 px-2 w-fit rounded-md border border-magnum-300 disabled:opacity-25"
                 disabled={busy}
-                onclick={() => disable(other)}>{$_("push.removeOther")}</button
+                onclick={() => disable(other)}
+                >{$_("push.removeOther", { npub: shortNpub(other) })}</button
               >
             {/each}
           </div>
@@ -205,6 +228,9 @@
           </div>
           {#if locked}
             <p class="text-neutral-500 text-xs">{$_("push.gateway.locked")}</p>
+            {#if !gateway && !busy}
+              <p class="text-red-500 text-xs">{$_("push.gateway.unreachable")}</p>
+            {/if}
           {/if}
           {#if gateway}
             <p class="text-neutral-500 text-xs">
@@ -264,7 +290,7 @@
                   >
                   <button
                     class="h-8 px-2 rounded-md border border-magnum-300"
-                    onclick={() => (dmConsentOpen = false)}
+                    onclick={() => (dmConsent = undefined)}
                     >{$_("push.dm.cancel")}</button
                   >
                 </div>
@@ -297,7 +323,7 @@
         {:else if gateway}
           <button
             class="h-8 px-2 w-fit rounded-md bg-magnum-600 font-medium text-magnum-100 hover:opacity-75 active:opacity-50 disabled:opacity-25"
-            disabled={busy || dmConsentOpen}
+            disabled={busy || dmConsentOpen || edited}
             onclick={enable}>{$_("push.enable")}</button
           >
         {/if}

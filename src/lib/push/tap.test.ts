@@ -11,12 +11,15 @@ import {
   getPublicKey,
   nip19,
 } from "nostr-tools";
+import { verifyEvent } from "nostr-tools/pure";
 import { describe, expect, it, vi } from "vitest";
 import {
+  accountReadRelays,
   clickRoute,
   configuredReadRelays,
   NOTIFICATIONS_PATH,
   notePath,
+  shortNpub,
   waitReadRelays,
 } from "./tap";
 import {
@@ -75,6 +78,8 @@ const deliver = async (
     gw: new FakeGateway(),
     pm: new FakePushManager(),
     store,
+    // The verifier lumilumi passes (manager.ts).
+    verifier: verifyEvent,
     relays: () => o.relays ?? [RELAY],
     fetcher: fakeFetcher(o.events ?? {}, asked),
     tapTimeouts: { account: 50, relays: 200, fetch: 200 },
@@ -263,6 +268,32 @@ describe("tap relays: the account's configured read relays only", () => {
       "wss://read.example.com/",
     ]);
     expect(configuredReadRelays({ useRelaySet: "0", relays: [] })).toEqual([]);
+  });
+
+  it("only the active settings' account gets relays; another account none", () => {
+    const setting = {
+      pubkey: user,
+      useRelaySet: "1",
+      relays: [{ url: RELAY, read: true }],
+    };
+    const none = () => undefined;
+    expect(accountReadRelays(setting, user, none)).toEqual([RELAY]);
+    expect(accountReadRelays(setting, "b".repeat(64), none)).toEqual([]);
+    expect(accountReadRelays({ ...setting, pubkey: "" }, user, none)).toEqual([]);
+    const asked: string[] = [];
+    const k10002 = (pk: string) => {
+      asked.push(pk);
+      return { kind: 10002, tags: [["r", OTHER_RELAY]] };
+    };
+    expect(
+      accountReadRelays({ ...setting, useRelaySet: "0" }, user, k10002),
+    ).toEqual([OTHER_RELAY]);
+    expect(asked).toEqual([user]);
+  });
+
+  it("short npub for buttons", () => {
+    const npub = nip19.npubEncode(user);
+    expect(shortNpub(user)).toBe(`${npub.slice(0, 9)}…${npub.slice(-4)}`);
   });
 
   it("waits for the relays to load, then gives up with []", async () => {

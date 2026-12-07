@@ -6,6 +6,13 @@
  * the pilot stored in IndexedDB. Only the categories of an account that is now `off` are
  * carried over (stored locally, nothing is sent). DM is never imported: it needs a fresh
  * consent.
+ *
+ * What the pilot left: `{enabled:true, gateway, account, sub, …, categories, epoch}` while
+ * on (plus `attention` / `categoriesPending` after a failed step), and only
+ * `{enabled:false, gateway, epoch}` after turning off. So in practice categories are
+ * imported only for an enabled pilot registration whose records are gone. A pending choice
+ * of an account that is `on` (`categoriesPending`) is not applied: it is dropped with the
+ * prefs, and the gateway's stored categories are shown.
  */
 import { CATEGORIES } from "@nostr-push/protocol";
 import type {
