@@ -226,6 +226,31 @@ describe("pilot users after the update", () => {
     push.dispose();
   });
 
+  it("a choice made in the manager is not overwritten", async () => {
+    const c = setup();
+    c.storage.setItem(LEGACY_PREFS_KEY, JSON.stringify({ categories: ["reply"] }));
+    const { push } = c;
+    await push.setAccount(c.signer.pubkey);
+    await push.start();
+    expect((await push.setCategories(["zap"])).ok).toBe(true);
+    expect(await importLegacyPrefs(push, c.storage)).toBe("dropped");
+    expect(push.state.desired?.categories).toEqual(["zap"]);
+    push.dispose();
+  });
+
+  it("a refused import keeps the key for the next load", async () => {
+    const storage = new Storage();
+    storage.setItem(LEGACY_PREFS_KEY, JSON.stringify({ categories: ["reply"] }));
+    const state = { account: "ab".repeat(32), status: "off", desired: null };
+    const push = {
+      getSnapshot: () => state as never,
+      setCategories: async () =>
+        ({ ok: false, reason: "accountMismatch", action: "retry" }) as const,
+    };
+    expect(await importLegacyPrefs(push, storage)).toBe("later");
+    expect(storage.getItem(LEGACY_PREFS_KEY)).not.toBeNull();
+  });
+
   it("unreadable prefs are dropped", async () => {
     const c = setup();
     c.storage.setItem(LEGACY_PREFS_KEY, "{not json");

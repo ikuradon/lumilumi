@@ -14,7 +14,7 @@ let account: string | null | undefined;
 let push: NostrPush | undefined;
 let loading: Promise<NostrPush | undefined> | undefined;
 
-// Until the manager has started, messages wait here; the first one loads it.
+// Until the manager is loaded, messages wait here; the first one loads it.
 const early: unknown[] = [];
 let forward = (data: unknown): void => {
   early.push(data);
@@ -50,16 +50,13 @@ export const loadPush = (): Promise<NostrPush | undefined> => {
       if (created) {
         push = created;
         void created.setAccount(account);
-        // A click needs the loaded gateway: messages are handled once start() ran.
-        void created
-          .start()
-          .catch(() => console.warn("push: start failed"))
-          .then(() => {
-            forward = (data) => void created.handleMessage(data);
-            for (const data of early.splice(0)) {
-              forward(data);
-            }
-          });
+        // Handled once start() was called, not when it ended: its upkeep can wait for the
+        // Web Lock and the network, and a tap needs no gateway (lumilumi passes its relays).
+        void created.start().catch(() => console.warn("push: start failed"));
+        forward = (data) => void created.handleMessage(data);
+        for (const data of early.splice(0)) {
+          forward(data);
+        }
       }
       return created;
     })

@@ -73,7 +73,7 @@ const deliver = async (
     configuredGateway: null,
     location: { href: `https://lumilumi.example/#nostr-push-tap=${tapId}` },
     options: {
-      // As manager.ts passes them.
+      // The verifier and a relay list as manager.ts passes them; short timeouts for the test.
       verifier: verifyEvent,
       relays: () => o.relays ?? [RELAY],
       fetcher: net.fetcher,

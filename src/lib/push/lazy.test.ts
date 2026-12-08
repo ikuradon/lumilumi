@@ -3,18 +3,16 @@ import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 const hex = "ab".repeat(32);
 
 /** The manager `./manager` creates, as far as `./lazy` uses it. */
-const fake = () => {
-  let started = () => {};
-  return {
-    setAccount: vi.fn(async (_account: string | null | undefined) => {}),
-    handleMessage: vi.fn(async (_data: unknown) => true),
-    start: vi.fn(() => new Promise<void>((r) => (started = r))),
-    started: () => started(),
-  };
-};
+const fake = () => ({
+  setAccount: vi.fn(async (_account: string | null | undefined) => {}),
+  handleMessage: vi.fn(async (_data: unknown) => true),
+  // A start() that has not ended (its upkeep waiting for the lock or the network).
+  start: vi.fn(() => new Promise<void>(() => {})),
+});
 let manager: ReturnType<typeof fake> | undefined;
 
-vi.mock("./manager", () => ({ createPush: () => manager }));
+const createPush = vi.fn(() => manager);
+vi.mock("./manager", () => ({ createPush: () => createPush() }));
 
 const click = { type: "nostr-push:click", notification: { type: "test" } };
 
@@ -72,26 +70,34 @@ describe("Service Worker messages", () => {
     expect(sw.startMessages).toHaveBeenCalledOnce();
   });
 
-  it("a message before the manager loaded loads it and is handled once start() ran", async () => {
+  it("a message before the manager loaded loads it and is handled once start() was called", async () => {
     const { lazy, post } = await listen();
     post(click);
     const push = await lazy.loadPush();
     expect(push).toBe(manager);
-    expect(manager?.handleMessage).not.toHaveBeenCalled();
-    manager?.started();
-    await vi.waitFor(() =>
-      expect(manager?.handleMessage).toHaveBeenCalledWith(click),
-    );
+    // start() has not ended (its upkeep may wait for the lock): the tap is not held back.
+    expect(manager?.start).toHaveBeenCalledOnce();
+    expect(manager?.handleMessage).toHaveBeenCalledExactlyOnceWith(click);
     post(click);
     expect(manager?.handleMessage).toHaveBeenCalledTimes(2);
+  });
+
+  it("a failed load keeps the messages; the next load delivers them once", async () => {
+    const { lazy, post } = await listen();
+    const loaded = manager;
+    createPush.mockImplementationOnce(() => {
+      throw new Error("chunk");
+    });
+    post(click);
+    expect(await lazy.loadPush()).toBeUndefined();
+    expect(await lazy.loadPush()).toBe(loaded);
+    expect(loaded?.handleMessage).toHaveBeenCalledExactlyOnceWith(click);
   });
 
   it("ignores other messages (the share target's)", async () => {
     const { lazy, post } = await listen();
     post({ title: "shared", text: "hi" });
     await lazy.loadPush();
-    manager?.started();
-    await new Promise((r) => setTimeout(r, 0));
     expect(manager?.handleMessage).not.toHaveBeenCalled();
     expect(manager?.start).toHaveBeenCalledOnce();
   });

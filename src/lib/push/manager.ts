@@ -66,6 +66,9 @@ const create = (): NostrPush => {
       goto(url, { state: page.state, shallow: true, replace: true }),
     // Loaded lazily: ./lazy forwards messages, the root layout the cold tap (router ready).
     listen: { serviceWorkerMessages: false, coldTap: false },
+    // A tap of a signed-out device (registrations are kept) need not wait the default 10 s:
+    // the account is known once the settings loaded (another account ends after 1 s anyway).
+    tapTimeouts: { account: 3_000 },
     // Codes only, also one line per tap (`tap warm event target`).
     log: (op, summary) => console.log(`push: ${op} ${summary}`),
   });
