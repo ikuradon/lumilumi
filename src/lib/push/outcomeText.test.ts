@@ -36,6 +36,7 @@ const cases: [FailOutcome, string][] = [
   [fail("refused", { detail: "gatewayInUse" }), "push.gateway.inUse"],
   [fail("refused", { detail: "notEnabled" }), "push.error.notEnabled"],
   [fail("refused", { detail: "invalidGateway" }), "push.error.invalidGateway"],
+  [fail("refused", { detail: "notAGateway" }), "push.error.notAGateway"],
   [classifyError(new NostrPushError(429, { error: "limit" })), "push.error.limit"],
   [fail("failed", { detail: "pushService" }), "push.error.generic"],
 ];

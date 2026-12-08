@@ -55,6 +55,9 @@ export const outcomeText = (o: FailOutcome): OutcomeText => {
       if (o.detail === "notEnabled") {
         return { key: "push.error.notEnabled" };
       }
+      if (o.detail === "notAGateway") {
+        return { key: "push.error.notAGateway" };
+      }
       if (o.detail === "invalidGateway" || o.detail === "noGateway") {
         return { key: "push.error.invalidGateway" };
       }

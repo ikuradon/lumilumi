@@ -589,6 +589,7 @@
       "staleConsent": "The account or notifications changed meanwhile. Please agree to DM notifications again.",
       "retryLater": "The gateway could not be reached. Please try again later.",
       "invalidGateway": "Enter a valid gateway URL.",
+      "notAGateway": "There is no nostr-push gateway at this URL. Check the URL.",
       "limit": "This account has too many registrations at the gateway. Remove old ones first."
     },
     "tap": {

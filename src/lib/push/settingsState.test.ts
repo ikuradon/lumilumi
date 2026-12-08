@@ -14,6 +14,7 @@ import {
 import { generateSecretKey, getPublicKey } from "nostr-tools";
 import { verifyEvent } from "nostr-tools/pure";
 import { describe, expect, it, vi } from "vitest";
+import { outcomeText } from "./outcomeText";
 
 const tab = (over: TestPushOverrides = {}) =>
   createTestPush({
@@ -120,6 +121,37 @@ describe("the device gateway", () => {
       detail: "gatewayInUse",
     });
     expect(t.push.state.gateway).toBeNull();
+    t.push.dispose();
+  });
+});
+
+describe("Load with a URL that is not a gateway", () => {
+  it.each([
+    ["a 404", () => new Response("not found", { status: 404 })],
+    [
+      "a web page",
+      () =>
+        new Response("<!doctype html>", {
+          status: 200,
+          headers: { "content-type": "text/html" },
+        }),
+    ],
+  ])("%s says so (not a repair)", async (_name, answer) => {
+    const t = tab();
+    t.gateway.elsewhere = async () => answer();
+    await t.push.setAccount(t.signer.pubkey);
+    await t.push.start();
+    const out = await t.push.setGateway("https://www.example.org/", {
+      verifyAccount: true,
+    });
+    expect(out).toMatchObject({
+      ok: false,
+      reason: "refused",
+      detail: "notAGateway",
+      action: "none",
+    });
+    expect(out.ok || outcomeText(out).key).toBe("push.error.notAGateway");
+    expect(t.push.state).toMatchObject({ gateway: null, attention: null });
     t.push.dispose();
   });
 });
