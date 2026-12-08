@@ -32,12 +32,12 @@
     !!s && (s.status === "on" || s.otherAccounts.length > 0),
   );
   /**
-   * A load of the device gateway ended without its metadata. Kept until a gateway is loaded:
-   * a later success of another operation clears `lastOutcome`.
+   * The device gateway's metadata is not loaded and no load runs: the field takes its URL to
+   * load it again (`lastOutcome` is not used: any later success clears it).
    */
-  let loadFailed = $state(false);
-  /** Its metadata could not be loaded: the field takes its URL to load it again. */
-  let unreachable = $derived(locked && !gateway && loadFailed);
+  let unreachable = $derived(
+    locked && !gateway && !!s && s.busy !== "loadGateway",
+  );
   /** On, but the settings are not known on this device yet ("Load settings" first). */
   let notLoaded = $derived(s?.status === "on" && s.desired === null);
   // While off with nothing chosen, enable() turns on every advertised category.
@@ -81,18 +81,7 @@
       }
       push = p;
       let shownOrigin: string | undefined;
-      let first = true;
       off = p.subscribe((next) => {
-        if (next.gateway) {
-          loadFailed = false;
-        } else if (
-          next.busy !== "loadGateway" &&
-          // A load just ended, or one ended before this page subscribed.
-          (s?.busy === "loadGateway" || (first && next.lastOutcome))
-        ) {
-          loadFailed = true;
-        }
-        first = false;
         // The field follows the loaded gateway (normalised origin, or moved by another tab).
         const origin = next.gateway?.origin;
         if (origin && origin !== shownOrigin) {
