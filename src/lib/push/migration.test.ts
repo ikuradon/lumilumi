@@ -74,7 +74,7 @@ const setup = () => ({
 });
 
 describe("pilot users after the update", () => {
-  it("a pilot registration shows on, with its categories and DM", async () => {
+  it("a pilot registration shows on, with its categories; DM asks again", async () => {
     const c = setup();
     const settings = await pilotEnable(c.gw, c.pm, c.store, c.signer, c.storage, [
       "reply",
@@ -86,11 +86,14 @@ describe("pilot users after the update", () => {
     await push.start();
     expect(push.state.status).toBe("on");
     expect(push.state.gateway?.origin).toBe(c.gw.origin);
+    // DM is not taken over as consented: the push server still sends it, the choice is
+    // off until the user agrees again (the page's DM notice).
     expect(push.state.desired).toEqual({
       categories: ["reply", "zap"],
-      dm: true,
+      dm: false,
     });
-    expect(push.state.attention).toBeNull();
+    expect(push.state.applied?.dm).toBe(true);
+    expect(push.state.attention).toBe("pending");
     // The old prefs are dropped, nothing imported over the records.
     expect(await importLegacyPrefs(push, c.storage)).toBe("dropped");
     expect(c.storage.getItem(LEGACY_PREFS_KEY)).toBeNull();
