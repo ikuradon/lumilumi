@@ -1,0 +1,154 @@
+/**
+ * What the settings page (`/settings/push`) reads from the manager's state, on the kit's
+ * fakes with lumilumi's options: the signer wait before "Turn on", the device gateway that
+ * could not be loaded (and its reload through the URL field), and a tap for another account.
+ */
+import type { NotificationClick } from "@nostr-push/sdk/manager/core";
+import { trackNostrLogin } from "@nostr-push/sdk/nostr-login";
+import {
+  createFakeGateway,
+  createTestPush,
+  fakeRelays,
+  type TestPushOverrides,
+} from "@nostr-push/sdk/testing";
+import { generateSecretKey, getPublicKey } from "nostr-tools";
+import { verifyEvent } from "nostr-tools/pure";
+import { describe, expect, it, vi } from "vitest";
+
+const tab = (over: TestPushOverrides = {}) =>
+  createTestPush({
+    configuredGateway: null,
+    ...over,
+    options: {
+      verifier: verifyEvent,
+      listen: { serviceWorkerMessages: false, coldTap: false },
+      ...over.options,
+    },
+  });
+
+/**
+ * Turned on at the fake gateway in an earlier tab, then the page loads again; `down` makes
+ * the gateway unreachable for the new tab.
+ */
+const onThenReload = async (net: { down: boolean; gate?: Promise<void> }) => {
+  const first = tab();
+  await first.push.start();
+  await first.push.setAccount(first.signer.pubkey);
+  expect((await first.push.setGateway(first.gateway.origin)).ok).toBe(true);
+  expect((await first.push.enable({ categories: ["reply"] })).ok).toBe(true);
+  first.push.dispose();
+  return tab({
+    gateway: first.gateway,
+    signer: first.signer,
+    store: first.store,
+    pushManager: first.pushManager,
+    options: {
+      platform: {
+        fetch: async (input, init) => {
+          await net.gate;
+          if (net.down) {
+            throw new TypeError("network error");
+          }
+          return first.gateway.fetch(input, init);
+        },
+      },
+    },
+  });
+};
+
+describe("Turn on waits for the signer", () => {
+  it("signer is pending until nostr-login's init finished", async () => {
+    const nlAuth = new EventTarget();
+    const presence = trackNostrLogin({
+      readyTimeoutMs: 10_000,
+      window: { document: nlAuth },
+    });
+    const t = tab({ options: { presence } });
+    await t.push.setAccount(t.signer.pubkey);
+    void t.push.start();
+    expect(t.push.state.signer).toBe("pending");
+    presence.ready();
+    await vi.waitFor(() => expect(t.push.state.signer).not.toBe("pending"));
+    t.push.dispose();
+  });
+});
+
+describe("the device gateway", () => {
+  it("loading, then unreachable: on without a gateway and a failure; the same URL reloads it", async () => {
+    let open = () => {};
+    const net = { down: true, gate: new Promise<void>((r) => (open = r)) };
+    const t = await onThenReload(net);
+    const started = t.push.start();
+    await t.push.setAccount(t.signer.pubkey);
+    // The page shows "loading the gateway".
+    await vi.waitFor(() => expect(t.push.state.busy).toBe("loadGateway"));
+    open();
+    await started;
+    // The page shows "could not be reached" and unlocks the URL field.
+    expect(t.push.state).toMatchObject({
+      status: "on",
+      gateway: null,
+      busy: null,
+    });
+    expect(t.push.state.lastOutcome).not.toBeNull();
+    net.down = false;
+    // Load with the device's gateway URL (an on account is not asked again).
+    const out = await t.push.setGateway(`${t.gateway.origin}/some/path`, {
+      verifyAccount: false,
+    });
+    expect(out.ok).toBe(true);
+    expect(t.push.state.gateway?.origin).toBe(t.gateway.origin);
+    expect(t.push.state.lastOutcome).toBeNull();
+    t.push.dispose();
+  });
+
+  it("another gateway is refused while this one has registrations", async () => {
+    const net = { down: true };
+    const t = await onThenReload(net);
+    const other = createFakeGateway({ origin: "https://other.example.com" });
+    t.gateway.elsewhere = other.fetch;
+    await t.push.setAccount(t.signer.pubkey);
+    await t.push.start();
+    expect(t.push.state.gateway).toBeNull();
+    net.down = false;
+    const out = await t.push.setGateway(other.origin, {
+      verifyAccount: false,
+    });
+    expect(out).toMatchObject({
+      ok: false,
+      reason: "refused",
+      detail: "gatewayInUse",
+    });
+    expect(t.push.state.gateway).toBeNull();
+    t.push.dispose();
+  });
+});
+
+describe("taps for another account", () => {
+  it("end after the SDK's short grace, not after the whole account timeout", async () => {
+    const t = tab({ relays: fakeRelays({}) });
+    await t.push.setAccount(getPublicKey(generateSecretKey()));
+    await t.push.start();
+    const click = new Promise<NotificationClick>((r) =>
+      t.push.onNotificationClick(r),
+    );
+    const at = Date.now();
+    await t.push.handleMessage({
+      type: "nostr-push:click",
+      notification: {
+        gateway: t.gateway.origin,
+        api: `${t.gateway.origin}/api`,
+        sub: "sub1",
+        to: t.signer.pubkey,
+        type: "event",
+        id: "a".repeat(64),
+        kind: 1,
+        category: "reply",
+      },
+    });
+    expect((await click).failure).toBe("otherAccount");
+    // lumilumi passes no tapTimeouts: the default account wait is 10 s.
+    expect(Date.now() - at).toBeLessThan(3_000);
+    t.push.dispose();
+  });
+});

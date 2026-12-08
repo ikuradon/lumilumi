@@ -1,10 +1,10 @@
 import {
-  MemoryRecordStore,
   type NostrEvent,
   type NotificationRouting,
   tapKey,
 } from "@nostr-push/sdk";
 import type { NotificationClick } from "@nostr-push/sdk/manager/core";
+import { createTestPush, fakeRelays, tamperedEvent } from "@nostr-push/sdk/testing";
 import {
   finalizeEvent,
   generateSecretKey,
@@ -22,12 +22,6 @@ import {
   shortNpub,
   waitReadRelays,
 } from "./tap";
-import {
-  FakeGateway,
-  FakePushManager,
-  fakeFetcher,
-  testPush,
-} from "./testing";
 
 const RELAY = "wss://relay.example.com/";
 const OTHER_RELAY = "wss://evil.example.org/";
@@ -45,8 +39,8 @@ const routingFor = (
   category: string,
   extra: Partial<NotificationRouting> = {},
 ): NotificationRouting => ({
-  gateway: "https://gw.example.com",
-  api: "https://gw.example.com/api",
+  gateway: "https://push.example.com",
+  api: "https://push.example.com/api",
   sub: "sub1",
   to: user,
   type: "event",
@@ -58,8 +52,9 @@ const routingFor = (
 });
 
 /**
- * Runs one click through the real manager (relays as lumilumi passes them, a fake fetcher)
- * and returns the route lumilumi takes for it.
+ * Runs one click through the real manager (relays and verifier as lumilumi passes them, the
+ * kit's relays and fetcher) and returns the route lumilumi takes for it, and the relays the
+ * fetcher connected to.
  */
 const deliver = async (
   routing: NotificationRouting,
@@ -70,22 +65,23 @@ const deliver = async (
     cold?: boolean;
   } = {},
 ) => {
-  const asked: string[][] = [];
-  const store = new MemoryRecordStore();
   const tapId = "T".repeat(22);
   const cleared: string[] = [];
-  const push = testPush({
-    gw: new FakeGateway(),
-    pm: new FakePushManager(),
-    store,
-    // The verifier lumilumi passes (manager.ts).
-    verifier: verifyEvent,
-    relays: () => o.relays ?? [RELAY],
-    fetcher: fakeFetcher(o.events ?? {}, asked),
-    tapTimeouts: { account: 50, relays: 200, fetch: 200 },
-    href: `https://lumilumi.example/#nostr-push-tap=${tapId}`,
-    clearTapFragment: (url) => {
-      cleared.push(url.href);
+  const net = fakeRelays(o.events ?? {});
+  const { push, store, clock } = createTestPush({
+    relays: net,
+    configuredGateway: null,
+    location: { href: `https://lumilumi.example/#nostr-push-tap=${tapId}` },
+    options: {
+      // As manager.ts passes them.
+      verifier: verifyEvent,
+      relays: () => o.relays ?? [RELAY],
+      fetcher: net.fetcher,
+      listen: { serviceWorkerMessages: false, coldTap: false },
+      tapTimeouts: { account: 50, relays: 200, fetch: 200 },
+      clearTapFragment: (url) => {
+        cleared.push(url.href);
+      },
     },
   });
   await push.setAccount(o.account ?? user);
@@ -97,7 +93,7 @@ const deliver = async (
     await store.setValue(tapKey(tapId), {
       ...routing,
       tap: tapId,
-      shownAt: Math.floor(Date.now() / 1000),
+      shownAt: Math.floor(clock.now() / 1000),
     });
     expect(await push.handleColdTap()).toBe(true);
   } else {
@@ -110,7 +106,7 @@ const deliver = async (
   }
   const c = await click;
   push.dispose();
-  return { route: clickRoute(c), click: c, asked, cleared };
+  return { route: clickRoute(c), click: c, asked: net.opened, cleared };
 };
 
 describe("taps through the manager", () => {
@@ -120,7 +116,7 @@ describe("taps through the manager", () => {
       events: { [RELAY]: [reply] },
     });
     expect(route).toEqual({ path: notePath(reply.id) });
-    expect(asked).toEqual([[RELAY]]);
+    expect(asked).toEqual([RELAY]);
   });
 
   it("opens the reacted note for a reaction", async () => {
@@ -150,13 +146,13 @@ describe("taps through the manager", () => {
     const { route, asked } = await deliver(routingFor(reply, "reply"), {
       events: { [OTHER_RELAY]: [reply] },
     });
-    expect(asked.flat()).not.toContain(OTHER_RELAY);
+    expect(asked).not.toContain(OTHER_RELAY);
     expect(route).toEqual({ path: NOTIFICATIONS_PATH, toast: "failed" });
   });
 
   it("a tampered event is not opened", async () => {
     const reply = sign(1, [["p", user]]);
-    const forged = { ...reply, content: "changed" };
+    const forged = tamperedEvent(reply);
     const { route } = await deliver(routingFor(reply, "reply"), {
       events: { [RELAY]: [forged] },
     });
