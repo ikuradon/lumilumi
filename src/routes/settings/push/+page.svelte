@@ -27,7 +27,7 @@
 
   let busy = $derived(running || !!s?.busy);
   let gateway = $derived(s?.gateway ?? null);
-  /** The device gateway has live registrations: it cannot be changed here. */
+  /** The account is on, or the device gateway has registrations: it cannot be changed here. */
   let locked = $derived(
     !!s && (s.status === "on" || s.otherAccounts.length > 0),
   );
@@ -87,6 +87,10 @@
       push = p;
       let shownOrigin: string | undefined;
       off = p.subscribe((next) => {
+        // The gateway loaded (also by the upkeep or a refresh): an error about it is stale.
+        if (next.gateway && !s?.gateway && !running) {
+          error = undefined;
+        }
         // The field follows the loaded gateway (normalised origin, or moved by another tab),
         // or shows the device gateway that did not load.
         const origin = next.gateway?.origin ?? next.deviceGateway ?? undefined;
@@ -140,11 +144,19 @@
     push?.clearGateway();
   };
 
-  // The field follows the loaded gateway. The device's gateway again reloads its metadata
-  // (an account that is on was checked when it turned on).
+  // The field follows the loaded gateway. While locked it is open only when the device
+  // gateway's origin is not known (an account that is on was checked when it turned on).
   const loadGateway = () =>
     run((p) => p.setGateway(gatewayInput, { verifyAccount: !locked }));
-  const retryGateway = (origin: string) => run((p) => p.setGateway(origin));
+  // "Try again" with the device gateway: its URL worked before and cannot be edited here, so
+  // "not a gateway" (e.g. an error page during an outage) reads as "try later".
+  const retryGateway = (origin: string) =>
+    run(async (p) => {
+      const out = await p.setGateway(origin);
+      return !out.ok && out.detail === "notAGateway"
+        ? { ...out, reason: "retryLater" as const }
+        : out;
+    });
 
   const onCategoryChange = (category: PublicCategory, e: Event) => {
     const input = e.currentTarget as HTMLInputElement;
@@ -285,7 +297,13 @@
           {#if s.busy === "loadGateway"}
             <p class="text-neutral-500 text-xs">{$_("push.gateway.loading")}</p>
           {:else if unreachable}
-            <p class="text-red-500 text-xs">{$_("push.gateway.unreachable")}</p>
+            <p class="text-red-500 text-xs">
+              {$_(
+                s.deviceGateway
+                  ? "push.gateway.unreachable"
+                  : "push.gateway.unreachableEnter",
+              )}
+            </p>
           {:else if locked}
             <p class="text-neutral-500 text-xs">{$_("push.gateway.locked")}</p>
           {/if}
