@@ -76,8 +76,8 @@
 
   import LoginUserContacts from "#lib/components/renderSnippets/nostr/LoginUserContacts.svelte";
   import { saveLocalStorage } from "#lib/func/storage.ts";
-  import { isNostrPushMessage } from "@nostr-push/sw/messages";
   import { nostrLoginPresence } from "#lib/push/signerState.ts";
+  import { followPushAccount, loadPush } from "#lib/push/lazy.ts";
 
   // プロパティ定義
   let { data, children }: { 
@@ -162,33 +162,20 @@
       navigation.type === "enter" &&
       location.hash.includes("nostr-push-tap=")
     ) {
-      import("#lib/push/manager.ts")
-        .then((m) => {
-          pushModule = m;
-          return m.handlePushColdTap();
-        })
+      loadPush()
+        .then((push) => push?.handleColdTap())
         .catch(() => console.warn("push: tap failed"));
     }
   });
 
-  // プッシュ通知（nostr-push）: Service Worker からのメッセージ（起動中の通知タップ等）
-  const handleSwMessage = (event: MessageEvent) => {
-    if (isNostrPushMessage(event.data)) {
-      import("#lib/push/manager.ts")
-        .then((m) => {
-          pushModule = m;
-          return m.handlePushMessage(event.data);
-        })
-        .catch(() => console.warn("push: message failed"));
-    }
-  };
-
-  // プッシュ通知（nostr-push）: ログイン中のアカウントをマネージャーに伝える（読み込み後のみ）
-  let pushModule: typeof import("#lib/push/manager.ts") | undefined =
-    $state.raw();
+  // プッシュ通知（nostr-push）: ログイン中のアカウントをマネージャーに伝える
+  // （設定の読み込み前は「不明」。NostrMain が onMount で読み込むので、このレイアウトの
+  // onMount の時点では読み込み済み）
+  let pushAccountKnown = $state(false);
   $effect(() => {
-    const pubkey = lumiSetting.value.pubkey;
-    pushModule?.syncPushAccount(pubkey);
+    followPushAccount(
+      pushAccountKnown ? lumiSetting.value.pubkey : undefined,
+    );
   });
 
   // 前回のpubkeyを記録（重複イベント防止用）
@@ -271,7 +258,7 @@
     document.addEventListener("nlAuth", handleNlAuth);
     // プッシュ通知: nostr-login の署名者の状態を追跡（init より前に開始）
     const pushPresence = nostrLoginPresence();
-    navigator.serviceWorker?.addEventListener("message", handleSwMessage);
+    pushAccountKnown = true;
 
     // 非同期初期化処理
     (async () => {
@@ -334,12 +321,7 @@
 
           // プッシュ通知の起動時処理（署名者は使わない）
           if (nostrLoginInitialized) {
-            import("#lib/push/manager.ts")
-              .then((m) => {
-                pushModule = m;
-                m.startPush();
-              })
-              .catch(() => console.warn("push: start-up failed"));
+            void loadPush();
           }
         }
       }
@@ -348,7 +330,6 @@
     // クリーンアップ関数を返す
     return () => {
       document.removeEventListener("nlAuth", handleNlAuth);
-      navigator.serviceWorker?.removeEventListener("message", handleSwMessage);
     };
   });
 

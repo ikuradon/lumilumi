@@ -11,13 +11,12 @@
   import SettingsCard from "#lib/components/SettingsElements/SettingsCard.svelte";
   import { outcomeText, type OutcomeText } from "#lib/push/outcomeText.ts";
   import { shortNpub } from "#lib/push/tap.ts";
+  import { loadPush } from "#lib/push/lazy.ts";
 
   let push: NostrPush | undefined = $state.raw();
   let s: PushState | undefined = $state.raw();
   let unsupported: "installRequired" | "unsupported" | undefined = $state();
   let gatewayInput = $state("");
-  /** The manager's start (gateway metadata load) has ended. */
-  let started = $state(false);
   /** The DM statements are shown: the consent token made when they were. */
   let dmConsent: DmConsent | undefined = $state.raw();
   let dmConsentOpen = $derived(!!dmConsent);
@@ -32,10 +31,27 @@
   let locked = $derived(
     !!s && (s.status === "on" || s.otherAccounts.length > 0),
   );
-  let chosen = $derived(
-    s?.desired?.categories ?? s?.applied?.categories ?? gateway?.categories ?? [],
+  /** Its metadata could not be loaded: the field takes its URL to load it again. */
+  let unreachable = $derived(
+    locked && !gateway && s?.busy !== "loadGateway" && !!s?.lastOutcome,
   );
-  let dmOn = $derived(s?.desired?.dm ?? s?.applied?.dm ?? false);
+  /** On, but the settings are not known on this device yet ("Load settings" first). */
+  let notLoaded = $derived(s?.status === "on" && s.desired === null);
+  // While off with nothing chosen, enable() turns on every advertised category.
+  let chosen = $derived(
+    s?.desired?.categories ??
+      (s?.status === "off" ? gateway?.categories : undefined) ??
+      [],
+  );
+  let dmOn = $derived(s?.desired?.dm ?? false);
+  /**
+   * The gateway still sends DM, the choice is off: a DM registration taken over from the
+   * pilot (consent is never taken over), or a turn-off of DM that failed. Every turn-off
+   * passes through this state, so not while an operation runs.
+   */
+  let dmStillOn = $derived(
+    s?.applied?.dm === true && s.desired?.dm === false && !busy,
+  );
   /** The field shows another gateway than the loaded one. */
   let edited = $derived(!!gateway && gatewayInput.trim() !== gateway.origin);
 
@@ -52,22 +68,15 @@
   onMount(() => {
     let off = () => {};
     let unmounted = false;
-    import("#lib/push/manager.ts").then((m) => {
+    loadPush().then(async (p) => {
       if (unmounted) {
         return;
       }
-      const p = m.startPush();
       if (!p) {
-        unsupported = m.pushUnsupported();
+        unsupported = (await import("#lib/push/manager.ts")).pushUnsupported();
         return;
       }
       push = p;
-      // The same start the manager is running: ended once the gateway loaded or failed.
-      p.start()
-        .catch(() => {})
-        .finally(() => {
-          started = true;
-        });
       let shownOrigin: string | undefined;
       off = p.subscribe((next) => {
         // The field follows the loaded gateway (normalised origin, or moved by another tab).
@@ -122,14 +131,10 @@
     push?.clearGateway();
   };
 
+  // The field follows the loaded gateway. The device's gateway again reloads its metadata
+  // (an account that is on was checked when it turned on).
   const loadGateway = () =>
-    run(async (p) => {
-      const out = await p.setGateway(gatewayInput, { verifyAccount: true });
-      if (out.ok) {
-        gatewayInput = out.value.origin;
-      }
-      return out;
-    });
+    run((p) => p.setGateway(gatewayInput, { verifyAccount: !locked }));
 
   const onCategoryChange = (category: PublicCategory, e: Event) => {
     const input = e.currentTarget as HTMLInputElement;
@@ -200,6 +205,25 @@
         {/if}
         {#if s.attention === "permission"}
           <p class="text-red-500">{$_("push.permissionNeeded")}</p>
+        {:else if dmStillOn}
+          <div class="flex flex-col gap-2">
+            <p class="text-red-500">{$_("push.dm.stillOn")}</p>
+            <div class="flex gap-2 flex-wrap">
+              {#if gateway?.dmOffered}
+                <button
+                  class="h-8 px-2 w-fit rounded-md border border-magnum-300 disabled:opacity-25"
+                  disabled={busy}
+                  onclick={() => (dmConsent = push?.createDmConsent())}
+                  >{$_("push.dm.keep")}</button
+                >
+              {/if}
+              <button
+                class="h-8 px-2 w-fit rounded-md border border-magnum-300 disabled:opacity-25"
+                disabled={busy}
+                onclick={repair}>{$_("push.dm.turnOff")}</button
+              >
+            </div>
+          </div>
         {:else if s.attention === "repair" || s.attention === "pending"}
           <div class="flex flex-col gap-2">
             <p class="text-red-500">
@@ -230,19 +254,20 @@
               placeholder="https://push.example.com"
               bind:value={gatewayInput}
               oninput={onGatewayInput}
-              disabled={busy || locked}
+              disabled={busy || (locked && !unreachable)}
             />
             <button
               class="h-8 px-2 rounded-md border border-magnum-300 disabled:opacity-25"
-              disabled={busy || locked || !gatewayInput.trim()}
+              disabled={busy || (locked && !unreachable) || !gatewayInput.trim()}
               onclick={loadGateway}>{$_("push.gateway.load")}</button
             >
           </div>
-          {#if locked}
+          {#if s.busy === "loadGateway"}
+            <p class="text-neutral-500 text-xs">{$_("push.gateway.loading")}</p>
+          {:else if unreachable}
+            <p class="text-red-500 text-xs">{$_("push.gateway.unreachable")}</p>
+          {:else if locked}
             <p class="text-neutral-500 text-xs">{$_("push.gateway.locked")}</p>
-            {#if started && !gateway && !busy}
-              <p class="text-red-500 text-xs">{$_("push.gateway.unreachable")}</p>
-            {/if}
           {/if}
           {#if gateway}
             <p class="text-neutral-500 text-xs">
@@ -254,7 +279,18 @@
 
         {#if gateway}
           <!-- 通知カテゴリ（ゲートウェイが対応しているもののみ） -->
-          <fieldset class="flex flex-col gap-1" disabled={busy}>
+          {#if notLoaded}
+            <div class="flex flex-col gap-2">
+              <p>{$_("push.notLoaded")}</p>
+              <button
+                class="h-8 px-2 w-fit rounded-md border border-magnum-300 disabled:opacity-25"
+                disabled={busy}
+                onclick={() => run((p) => p.refresh())}
+                >{$_("push.loadSettings")}</button
+              >
+            </div>
+          {/if}
+          <fieldset class="flex flex-col gap-1" disabled={busy || notLoaded}>
             <legend class="font-bold">{$_("push.categories.label")}</legend>
             {#each gateway.categories as category (category)}
               <label class="flex gap-2 items-center">
@@ -276,7 +312,7 @@
                 type="checkbox"
                 class="rounded-checkbox"
                 checked={dmOn}
-                disabled={busy}
+                disabled={busy || notLoaded}
                 onchange={onDmChange}
               />
               {$_("push.dm.label")}
@@ -335,9 +371,12 @@
         {:else if gateway}
           <button
             class="h-8 px-2 w-fit rounded-md bg-magnum-600 font-medium text-magnum-100 hover:opacity-75 active:opacity-50 disabled:opacity-25"
-            disabled={busy || dmConsentOpen || edited}
+            disabled={busy || dmConsentOpen || edited || s.signer === "pending"}
             onclick={enable}>{$_("push.enable")}</button
           >
+          {#if s.signer === "pending"}
+            <p class="text-neutral-500 text-xs">{$_("push.signerPending")}</p>
+          {/if}
         {/if}
       </div>
     {/if}

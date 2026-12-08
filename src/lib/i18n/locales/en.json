@@ -535,7 +535,8 @@
       "name": "Gateway: {name}",
       "access": "Access: {access}",
       "inUse": "This device already uses another gateway. Turn its notifications off first.",
-      "unreachable": "The gateway of this device could not be reached. Reload the page to try again."
+      "unreachable": "The gateway of this device could not be reached. Enter its URL and load it again, or reload the page.",
+      "loading": "Loading the gateway..."
     },
     "categories": {
       "label": "Notify me about",
@@ -553,7 +554,10 @@
       "consent2": "The gateway receives your gift-wrapped (encrypted) DMs and learns who receives DMs and when.",
       "consent3": "DMs you send yourself (their self-addressed copies) can alert your other devices.",
       "agree": "Turn on DM notifications",
-      "cancel": "Cancel"
+      "cancel": "Cancel",
+      "stillOn": "Direct message notifications are still on at the gateway. Keep them (you will be asked to agree again) or turn them off.",
+      "keep": "Keep DM notifications",
+      "turnOff": "Turn DM notifications off"
     },
     "preview": "A notification shows a text preview only for public notes that anyone can read. Everything else is shown as generic text.",
     "enable": "Turn on notifications",
@@ -617,6 +621,9 @@
     "categoriesPending": "The notification categories you chose may not be saved at the gateway yet. Repair to apply them.",
     "attention": "Notifications on this device need to be repaired with your signer (the subscription could not be renewed automatically).",
     "repair": "Repair notifications",
-    "installRequired": "On iPhone and iPad, add lumilumi to the Home Screen and open it from there to use notifications."
+    "installRequired": "On iPhone and iPad, add lumilumi to the Home Screen and open it from there to use notifications.",
+    "signerPending": "Waiting for your signer...",
+    "notLoaded": "Notifications are on, but their settings are not known on this device yet.",
+    "loadSettings": "Load settings"
   }
 }

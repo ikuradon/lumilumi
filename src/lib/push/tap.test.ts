@@ -296,17 +296,20 @@ describe("tap relays: the account's configured read relays only", () => {
     expect(shortNpub(user)).toBe(`${npub.slice(0, 9)}…${npub.slice(-4)}`);
   });
 
-  it("waits for the relays to load, then gives up with []", async () => {
+  it("waits for the relays to load, until the manager stops waiting", async () => {
     vi.useFakeTimers();
     try {
       let relays: string[] = [];
-      const waiting = waitReadRelays(() => relays, 1000, 100);
+      const waiting = waitReadRelays(() => relays, new AbortController().signal, 100);
       await vi.advanceTimersByTimeAsync(300);
       relays = [RELAY];
       await vi.advanceTimersByTimeAsync(100);
       expect(await waiting).toEqual([RELAY]);
-      const empty = waitReadRelays(() => [], 1000, 100);
-      await vi.advanceTimersByTimeAsync(1100);
+      const stop = new AbortController();
+      const empty = waitReadRelays(() => [], stop.signal, 100);
+      await vi.advanceTimersByTimeAsync(1000);
+      stop.abort();
+      await vi.advanceTimersByTimeAsync(100);
       expect(await empty).toEqual([]);
     } finally {
       vi.useRealTimers();

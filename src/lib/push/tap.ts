@@ -63,18 +63,17 @@ export const accountReadRelays = (
 
 /**
  * Polls `read` until it gives relays (the app's settings and kind:10002 load after start-up)
- * or `timeoutMs` passed; then whatever it gives, possibly `[]` (the manager ends the tap with
- * `noRelays`).
+ * or the manager stopped waiting (`signal`, aborted after `tapTimeouts.relays` or on
+ * `dispose()`); then whatever it gives, possibly `[]`.
  */
 export const waitReadRelays = async (
   read: () => string[],
-  timeoutMs: number,
+  signal: AbortSignal,
   pollMs = 250,
 ): Promise<string[]> => {
-  const deadline = Date.now() + timeoutMs;
   for (;;) {
     const urls = read();
-    if (urls.length > 0 || Date.now() >= deadline) {
+    if (urls.length > 0 || signal.aborted) {
       return urls;
     }
     await new Promise((r) => setTimeout(r, pollMs));
@@ -92,11 +91,12 @@ export const clickRoute = (
   if (click.failure === "otherAccount") {
     return { path: NOTIFICATIONS_PATH, toast: "other-account" };
   }
-  if (click.verified && click.target) {
-    // The account may have changed after the check (computed at delivery).
-    return click.forActiveAccount
-      ? { path: notePath(click.target.id) }
-      : { path: NOTIFICATIONS_PATH, toast: "other-account" };
+  if (click.target && click.forActiveAccount) {
+    return { path: notePath(click.target.id) };
+  }
+  if (click.target) {
+    // The account changed after the check (computed at delivery).
+    return { path: NOTIFICATIONS_PATH, toast: "other-account" };
   }
   if (
     click.failure === "noRelays" ||

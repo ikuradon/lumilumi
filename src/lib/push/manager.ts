@@ -1,8 +1,7 @@
 /**
- * lumilumi's push manager (`@nostr-push/sdk/manager`): one per page, created on first use and
- * imported lazily (only in the browser). The SDK keeps the registrations, the tabs and the
- * Service Worker in step; this module wires lumilumi's account, signer presence, relays and
- * routes into it.
+ * lumilumi's push manager (`@nostr-push/sdk/manager`): one per page, imported lazily (only in
+ * the browser, through `./lazy`). The SDK keeps the registrations, the tabs and the Service
+ * Worker in step; this module wires lumilumi's signer presence, relays and routes into it.
  */
 import {
   createNostrPush,
@@ -18,13 +17,10 @@ import { t as _ } from "@konemono/svelte5-i18n";
 import { addToast } from "#lib/components/Elements/Toast.svelte";
 import { app, queryClient } from "#lib/stores/stores.ts";
 import { lumiSetting } from "#lib/stores/globalRunes.svelte.ts";
-import { getKind10002Key, STORAGE_KEYS } from "#lib/func/localStorageKeys.ts";
+import { getKind10002Key } from "#lib/func/localStorageKeys.ts";
 import { accountReadRelays, clickRoute, waitReadRelays } from "./tap";
 import { importLegacyPrefs } from "./legacyPrefs";
 import { nostrLoginPresence } from "./signerState";
-import { accountOf } from "./account";
-
-const RELAYS_TIMEOUT_MS = 8_000;
 
 export const pushSupported = (): boolean =>
   typeof window !== "undefined" &&
@@ -59,27 +55,22 @@ const create = (): NostrPush => {
     // The SDK passes the verifier a copy of each event (nostr-tools caches on the object).
     verifier: verifyEvent,
     presence: nostrLoginPresence(),
-    relays: (account) =>
+    // Until lumilumi's settings give relays, or the manager gives up (tapTimeouts.relays).
+    relays: (account, { signal }) =>
       waitReadRelays(
         () => accountReadRelays(lumiSetting.value, account, cachedKind10002),
-        RELAYS_TIMEOUT_MS,
+        signal,
       ),
     fetcher: rxNostrFetcher(() => get(app)?.rxNostr),
     clearTapFragment: (url) =>
       goto(url, { state: page.state, shallow: true, replace: true }),
-    // Loaded lazily: the root layout forwards messages and the cold tap.
+    // Loaded lazily: ./lazy forwards messages, the root layout the cold tap (router ready).
     listen: { serviceWorkerMessages: false, coldTap: false },
-    // A tap for another account than the (known) active one need not wait long: the
-    // settings load at start-up.
-    tapTimeouts: { account: 3_000 },
+    // Codes only, also one line per tap (`tap warm event target`).
     log: (op, summary) => console.log(`push: ${op} ${summary}`),
   });
   push.onNotificationClick(async (click) => {
     const { path, toast } = clickRoute(click);
-    // Codes only (never the event or the account).
-    console.log(
-      `push: tap ${click.source} ${click.type} ${click.failure ?? (click.target ? "target" : "none")}`,
-    );
     if (toast) {
       addToast({
         data: {
@@ -111,31 +102,13 @@ const create = (): NostrPush => {
 
 let instance: NostrPush | undefined;
 
-/** The page's manager (created on first use; browser only). */
-export const pushManager = (): NostrPush => {
+/** The page's manager (created on first use); `undefined` where push cannot work. */
+export const createPush = (): NostrPush | undefined => {
+  if (!pushSupported()) {
+    return undefined;
+  }
   instance ??= create();
   return instance;
-};
-
-let recheck: ReturnType<typeof setTimeout> | undefined;
-
-/** Tells the manager lumilumi's account (`lumiSetting.value.pubkey`). */
-export const syncPushAccount = (pubkey: string): void => {
-  clearTimeout(recheck);
-  const account = accountOf(
-    pubkey,
-    localStorage.getItem(STORAGE_KEYS.LUMI_SETTINGS),
-  );
-  if (account !== undefined) {
-    void pushManager().setAccount(account);
-  } else {
-    // Settings still loading, or a sign-out whose (debounced) save has not landed yet:
-    // checked again every second until determined (one timer at a time).
-    recheck = setTimeout(
-      () => syncPushAccount(lumiSetting.value.pubkey),
-      1_000,
-    );
-  }
 };
 
 /**
@@ -150,28 +123,7 @@ export const pushUnsupported = ():
     return undefined;
   }
   return typeof window !== "undefined" &&
-    pushManager().getSnapshot().support === "installRequired"
+    (instance ??= create()).getSnapshot().support === "installRequired"
     ? "installRequired"
     : "unsupported";
-};
-
-/** Starts the manager (prompt-free upkeep); idempotent, never throws. */
-export const startPush = (): NostrPush | undefined => {
-  if (!pushSupported()) {
-    return undefined;
-  }
-  const push = pushManager();
-  syncPushAccount(lumiSetting.value.pubkey);
-  push.start().catch(() => console.warn("push: start failed"));
-  return push;
-};
-
-/** Cold tap from `location.hash` (root layout, first navigation). */
-export const handlePushColdTap = async (): Promise<void> => {
-  await startPush()?.handleColdTap();
-};
-
-/** A message of the nostr-push Service Worker module. */
-export const handlePushMessage = async (data: unknown): Promise<void> => {
-  await startPush()?.handleMessage(data);
 };

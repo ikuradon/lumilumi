@@ -14,10 +14,9 @@
  * of an account that is `on` (`categoriesPending`) is not applied: it is dropped with the
  * prefs, and the gateway's stored categories are shown.
  */
-import { CATEGORIES } from "@nostr-push/protocol";
-import type {
-  NostrPush,
-  PublicCategory,
+import {
+  isPublicCategory,
+  type NostrPush,
 } from "@nostr-push/sdk/manager/core";
 
 export const LEGACY_PREFS_KEY = "lumiPushPrefs";
@@ -27,14 +26,11 @@ interface KeyValueStorage {
   removeItem(key: string): void;
 }
 
-const isPublic = (c: unknown): c is PublicCategory =>
-  typeof c === "string" &&
-  c !== "dm" &&
-  (CATEGORIES as readonly string[]).includes(c);
-
 /**
- * Imports the categories of `state.account` once its state is known; drops the old key
- * when it was for this account (or unreadable). Returns what happened.
+ * Imports the categories of `state.account` once its state is known, while it is `off` with
+ * nothing chosen in the manager yet; drops the old key once that succeeded, or when it was
+ * for this account but there is nothing to import (or unreadable). A refused import keeps
+ * the key for the next load. Returns what happened.
  */
 export const importLegacyPrefs = async (
   push: Pick<NostrPush, "getSnapshot" | "setCategories">,
@@ -44,7 +40,7 @@ export const importLegacyPrefs = async (
   if (raw === null) {
     return "none";
   }
-  const { account, status } = push.getSnapshot();
+  const { account, status, desired } = push.getSnapshot();
   if (typeof account !== "string" || status === "loading") {
     return "later";
   }
@@ -57,8 +53,10 @@ export const importLegacyPrefs = async (
   if (typeof prefs.account === "string" && prefs.account !== account) {
     return "later"; // another account's pilot prefs
   }
-  if (status === "off" && Array.isArray(prefs.categories)) {
-    const categories = [...new Set(prefs.categories.filter(isPublic))];
+  if (status === "off" && desired === null && Array.isArray(prefs.categories)) {
+    const categories = [
+      ...new Set(prefs.categories.filter(isPublicCategory)),
+    ];
     const result = await push.setCategories(categories);
     if (!result.ok) {
       return "later";
