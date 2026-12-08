@@ -535,7 +535,8 @@
       "name": "Gateway: {name}",
       "access": "Access: {access}",
       "inUse": "This device already uses another gateway. Turn its notifications off first.",
-      "unreachable": "The gateway of this device could not be reached. Enter its URL and load it again, or reload the page.",
+      "unreachable": "The gateway of this device could not be reached.",
+      "retry": "Try again",
       "loading": "Loading the gateway..."
     },
     "categories": {

@@ -32,12 +32,17 @@
     !!s && (s.status === "on" || s.otherAccounts.length > 0),
   );
   /**
-   * The device gateway's metadata is not loaded and no load runs: the field takes its URL to
-   * load it again (`lastOutcome` is not used: any later success clears it).
+   * The device gateway's metadata is not loaded and no load runs (`lastOutcome` is not used:
+   * any later success clears it). "Try again" reloads `deviceGateway`.
    */
   let unreachable = $derived(
     locked && !gateway && !!s && s.busy !== "loadGateway",
   );
+  /**
+   * The URL field takes a URL: not while the device gateway is in use, unless it did not load
+   * and its origin is not known either (on, but no live registration left).
+   */
+  let fieldOpen = $derived(!locked || (unreachable && !s?.deviceGateway));
   /** On, but the settings are not known on this device yet ("Load settings" first). */
   let notLoaded = $derived(s?.status === "on" && s.desired === null);
   // While off with nothing chosen, enable() turns on every advertised category.
@@ -82,8 +87,9 @@
       push = p;
       let shownOrigin: string | undefined;
       off = p.subscribe((next) => {
-        // The field follows the loaded gateway (normalised origin, or moved by another tab).
-        const origin = next.gateway?.origin;
+        // The field follows the loaded gateway (normalised origin, or moved by another tab),
+        // or shows the device gateway that did not load.
+        const origin = next.gateway?.origin ?? next.deviceGateway ?? undefined;
         if (origin && origin !== shownOrigin) {
           gatewayInput = origin;
         }
@@ -138,6 +144,7 @@
   // (an account that is on was checked when it turned on).
   const loadGateway = () =>
     run((p) => p.setGateway(gatewayInput, { verifyAccount: !locked }));
+  const retryGateway = (origin: string) => run((p) => p.setGateway(origin));
 
   const onCategoryChange = (category: PublicCategory, e: Event) => {
     const input = e.currentTarget as HTMLInputElement;
@@ -257,13 +264,23 @@
               placeholder="https://push.example.com"
               bind:value={gatewayInput}
               oninput={onGatewayInput}
-              disabled={busy || (locked && !unreachable)}
+              disabled={busy || !fieldOpen}
             />
-            <button
-              class="h-8 px-2 rounded-md border border-magnum-300 disabled:opacity-25"
-              disabled={busy || (locked && !unreachable) || !gatewayInput.trim()}
-              onclick={loadGateway}>{$_("push.gateway.load")}</button
-            >
+            {#if unreachable && s.deviceGateway}
+              {@const origin = s.deviceGateway}
+              <button
+                class="h-8 px-2 rounded-md border border-magnum-300 disabled:opacity-25"
+                disabled={busy}
+                onclick={() => retryGateway(origin)}
+                >{$_("push.gateway.retry")}</button
+              >
+            {:else}
+              <button
+                class="h-8 px-2 rounded-md border border-magnum-300 disabled:opacity-25"
+                disabled={busy || !fieldOpen || !gatewayInput.trim()}
+                onclick={loadGateway}>{$_("push.gateway.load")}</button
+              >
+            {/if}
           </div>
           {#if s.busy === "loadGateway"}
             <p class="text-neutral-500 text-xs">{$_("push.gateway.loading")}</p>

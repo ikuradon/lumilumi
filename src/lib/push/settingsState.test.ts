@@ -1,7 +1,8 @@
 /**
  * What the settings page (`/settings/push`) reads from the manager's state, on the kit's
  * fakes with lumilumi's options: the signer wait before "Turn on", the device gateway that
- * could not be loaded (and its reload through the URL field), and a tap for another account.
+ * could not be loaded (and "Try again" with its origin), a URL that is not a gateway, and a
+ * tap for another account.
  */
 import type { NotificationClick } from "@nostr-push/sdk/manager/core";
 import { trackNostrLogin } from "@nostr-push/sdk/nostr-login";
@@ -66,7 +67,7 @@ describe("Turn on waits for the signer", () => {
 });
 
 describe("the device gateway", () => {
-  it("loading, then unreachable: on without a gateway and a failure; the same URL reloads it", async () => {
+  it("loading, then unreachable: on without a gateway; Try again reloads the device gateway", async () => {
     const t = await onThenReload();
     const load = t.gateway.hold({ path: METADATA });
     const started = t.push.start();
@@ -79,21 +80,24 @@ describe("the device gateway", () => {
     t.gateway.down = true;
     load.release();
     await started;
-    // The page shows "could not be reached" and unlocks the URL field.
+    // The page shows "could not be reached" and "Try again" with the device gateway's origin
+    // (the user does not type it again).
     expect(t.push.state).toMatchObject({
       status: "on",
       gateway: null,
+      deviceGateway: t.gateway.origin,
       busy: null,
     });
-    expect(t.push.state.lastOutcome).not.toBeNull();
+    expect(t.push.state.lastOutcome).toMatchObject({ op: "loadGateway" });
     t.gateway.down = false;
-    // Load with the device's gateway URL (an on account is not asked again).
-    const out = await t.push.setGateway(`${t.gateway.origin}/some/path`, {
-      verifyAccount: false,
-    });
-    expect(out.ok).toBe(true);
+    // Try again (an on account is not asked again).
+    const origin = t.push.state.deviceGateway;
+    expect(origin && (await t.push.setGateway(origin)).ok).toBe(true);
     expect(t.push.state.gateway?.origin).toBe(t.gateway.origin);
     expect(t.push.state.lastOutcome).toBeNull();
+    // Turned off: no device gateway any more, so the URL field opens again.
+    expect((await t.push.disable()).ok).toBe(true);
+    expect(t.push.state.deviceGateway).toBeNull();
     t.push.dispose();
   });
 
