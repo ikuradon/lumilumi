@@ -66,12 +66,31 @@ const create = (): NostrPush => {
       goto(url, { state: page.state, shallow: true, replace: true }),
     // Loaded lazily: ./lazy forwards messages, the root layout the cold tap (router ready).
     listen: { serviceWorkerMessages: false, coldTap: false },
-    // A tap of a signed-out device (registrations are kept) need not wait the default 10 s:
-    // the account is known once the settings loaded (another account ends after 1 s anyway).
+    // lumilumi's signed-out (`null`) is final (set once its settings loaded), so a tap of a
+    // signed-out device need not wait the default 10 s (another account ends after 1 s).
     tapTimeouts: { account: 3_000 },
     // Codes only, also one line per tap (`tap warm event target`).
     log: (op, summary) => console.log(`push: ${op} ${summary}`),
   });
+  let legacy: "idle" | "busy" | "done" = "idle";
+  push.subscribe(() => {
+    if (legacy !== "idle") {
+      return;
+    }
+    legacy = "busy";
+    importLegacyPrefs(push, localStorage).then(
+      (r) => (legacy = r === "later" ? "idle" : "done"),
+      () => (legacy = "idle"),
+    );
+  });
+  return push;
+};
+
+/**
+ * Sends taps to lumilumi's routes, once the router can navigate (`./lazy`): the manager keeps
+ * the clicks that came before.
+ */
+export const routeClicks = (push: NostrPush): void => {
   push.onNotificationClick(async (click) => {
     const { path, toast } = clickRoute(click);
     if (toast) {
@@ -89,18 +108,6 @@ const create = (): NostrPush => {
     }
     await goto(path, click.source === "cold" ? { replace: true } : {});
   });
-  let legacy: "idle" | "busy" | "done" = "idle";
-  push.subscribe(() => {
-    if (legacy !== "idle") {
-      return;
-    }
-    legacy = "busy";
-    importLegacyPrefs(push, localStorage).then(
-      (r) => (legacy = r === "later" ? "idle" : "done"),
-      () => (legacy = "idle"),
-    );
-  });
-  return push;
 };
 
 let instance: NostrPush | undefined;

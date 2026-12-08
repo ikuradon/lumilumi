@@ -13,6 +13,24 @@ const HEX_PUBKEY = /^[0-9a-f]{64}$/;
 let account: string | null | undefined;
 let push: NostrPush | undefined;
 let loading: Promise<NostrPush | undefined> | undefined;
+/** The root layout mounted: the router can navigate. */
+let routerIsReady = false;
+/** Hands the manager's clicks to the router (set once the manager is loaded). */
+let route: (() => void) | undefined;
+
+/** Clicks go to the router only once both exist; earlier ones wait in the manager. */
+const routeClicks = (): void => {
+  if (routerIsReady && route) {
+    route();
+    route = undefined;
+  }
+};
+
+/** Once, when the router can navigate (the root layout's `onMount`). */
+export const pushRouterReady = (): void => {
+  routerIsReady = true;
+  routeClicks();
+};
 
 // Until the manager is loaded, messages wait here; the first one loads it.
 const early: unknown[] = [];
@@ -49,6 +67,8 @@ export const loadPush = (): Promise<NostrPush | undefined> => {
       const created = m.createPush();
       if (created) {
         push = created;
+        route = () => m.routeClicks(created);
+        routeClicks();
         void created.setAccount(account);
         // Handled once start() was called, not when it ended: its upkeep can wait for the
         // Web Lock and the network, and a tap needs no gateway (lumilumi passes its relays).

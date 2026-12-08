@@ -77,7 +77,11 @@
   import LoginUserContacts from "#lib/components/renderSnippets/nostr/LoginUserContacts.svelte";
   import { saveLocalStorage } from "#lib/func/storage.ts";
   import { nostrLoginPresence } from "#lib/push/signerState.ts";
-  import { followPushAccount, loadPush } from "#lib/push/lazy.ts";
+  import {
+    followPushAccount,
+    loadPush,
+    pushRouterReady,
+  } from "#lib/push/lazy.ts";
 
   // プロパティ定義
   let { data, children }: { 
@@ -259,6 +263,8 @@
     // プッシュ通知: nostr-login の署名者の状態を追跡（init より前に開始）
     const pushPresence = nostrLoginPresence();
     pushAccountKnown = true;
+    // プッシュ通知: ルーターが遷移できるようになった（それまでのタップはマネージャーが保持）
+    pushRouterReady();
 
     // 非同期初期化処理
     (async () => {

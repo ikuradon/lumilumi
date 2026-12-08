@@ -12,12 +12,17 @@ const fake = () => ({
 let manager: ReturnType<typeof fake> | undefined;
 
 const createPush = vi.fn(() => manager);
-vi.mock("./manager", () => ({ createPush: () => createPush() }));
+const routeClicks = vi.fn();
+vi.mock("./manager", () => ({
+  createPush: () => createPush(),
+  routeClicks: (push: unknown) => routeClicks(push),
+}));
 
 const click = { type: "nostr-push:click", notification: { type: "test" } };
 
 beforeEach(() => {
   vi.resetModules();
+  routeClicks.mockClear();
   manager = fake();
 });
 
@@ -110,5 +115,27 @@ describe("Service Worker messages", () => {
     vi.resetModules();
     manager = undefined;
     expect(await (await import("./lazy")).loadPush()).toBeUndefined();
+  });
+});
+
+describe("pushRouterReady", () => {
+  it("clicks reach the router only once it is ready and the manager is loaded, once", async () => {
+    const lazy = await import("./lazy");
+    await lazy.loadPush();
+    // Before the router is ready the manager keeps its clicks.
+    expect(routeClicks).not.toHaveBeenCalled();
+    lazy.pushRouterReady();
+    expect(routeClicks).toHaveBeenCalledExactlyOnceWith(manager);
+    lazy.pushRouterReady();
+    await lazy.loadPush();
+    expect(routeClicks).toHaveBeenCalledOnce();
+  });
+
+  it("a router ready before the manager loaded gets its clicks once it is", async () => {
+    const lazy = await import("./lazy");
+    lazy.pushRouterReady();
+    expect(routeClicks).not.toHaveBeenCalled();
+    await lazy.loadPush();
+    expect(routeClicks).toHaveBeenCalledExactlyOnceWith(manager);
   });
 });
