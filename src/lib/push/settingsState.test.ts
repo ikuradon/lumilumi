@@ -27,11 +27,13 @@ const tab = (over: TestPushOverrides = {}) =>
     },
   });
 
+const METADATA = "/.well-known/nostr-push.json";
+
 /**
- * Turned on at the fake gateway in an earlier tab, then the page loads again; `down` makes
- * the gateway unreachable for the new tab.
+ * Turned on at the fake gateway in an earlier tab, then the page loads again (the gateway's
+ * `down` makes it unreachable for the new tab).
  */
-const onThenReload = async (net: { down: boolean; gate?: Promise<void> }) => {
+const onThenReload = async () => {
   const first = tab();
   await first.push.start();
   await first.push.setAccount(first.signer.pubkey);
@@ -43,17 +45,6 @@ const onThenReload = async (net: { down: boolean; gate?: Promise<void> }) => {
     signer: first.signer,
     store: first.store,
     pushManager: first.pushManager,
-    options: {
-      platform: {
-        fetch: async (input, init) => {
-          await net.gate;
-          if (net.down) {
-            throw new TypeError("network error");
-          }
-          return first.gateway.fetch(input, init);
-        },
-      },
-    },
   });
 };
 
@@ -76,14 +67,17 @@ describe("Turn on waits for the signer", () => {
 
 describe("the device gateway", () => {
   it("loading, then unreachable: on without a gateway and a failure; the same URL reloads it", async () => {
-    let open = () => {};
-    const net = { down: true, gate: new Promise<void>((r) => (open = r)) };
-    const t = await onThenReload(net);
+    const t = await onThenReload();
+    const load = t.gateway.hold({ path: METADATA });
     const started = t.push.start();
     await t.push.setAccount(t.signer.pubkey);
     // The page shows "loading the gateway".
-    await vi.waitFor(() => expect(t.push.state.busy).toBe("loadGateway"));
-    open();
+    await load.reached;
+    expect(t.push.state.busy).toBe("loadGateway");
+    // The held load fails, and so does every request after it (the upkeep's retry).
+    t.gateway.failNext("network", { path: METADATA });
+    t.gateway.down = true;
+    load.release();
     await started;
     // The page shows "could not be reached" and unlocks the URL field.
     expect(t.push.state).toMatchObject({
@@ -92,7 +86,7 @@ describe("the device gateway", () => {
       busy: null,
     });
     expect(t.push.state.lastOutcome).not.toBeNull();
-    net.down = false;
+    t.gateway.down = false;
     // Load with the device's gateway URL (an on account is not asked again).
     const out = await t.push.setGateway(`${t.gateway.origin}/some/path`, {
       verifyAccount: false,
@@ -104,14 +98,14 @@ describe("the device gateway", () => {
   });
 
   it("another gateway is refused while this one has registrations", async () => {
-    const net = { down: true };
-    const t = await onThenReload(net);
+    const t = await onThenReload();
+    t.gateway.down = true;
     const other = createFakeGateway({ origin: "https://other.example.com" });
     t.gateway.elsewhere = other.fetch;
     await t.push.setAccount(t.signer.pubkey);
     await t.push.start();
     expect(t.push.state.gateway).toBeNull();
-    net.down = false;
+    t.gateway.down = false;
     const out = await t.push.setGateway(other.origin, {
       verifyAccount: false,
     });
