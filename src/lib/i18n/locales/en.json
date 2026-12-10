@@ -593,7 +593,8 @@
       "full": "The gateway is full at the moment. Please try again later.",
       "invalidGateway": "Enter a valid gateway URL.",
       "notAGateway": "There is no nostr-push gateway at this URL. Check the URL.",
-      "limit": "This account has too many registrations at the gateway. Remove old ones first."
+      "limit": "This account has too many registrations at the gateway. Remove old ones first.",
+      "notOffered": "The gateway does not offer this choice."
     },
     "tap": {
       "title": "Notification",
@@ -628,6 +629,36 @@
     "installRequired": "On iPhone and iPad, add lumilumi to the Home Screen and open it from there to use notifications.",
     "signerPending": "Waiting for your signer...",
     "notLoaded": "Notifications are on, but their settings are not known on this device yet.",
-    "loadSettings": "Load settings"
+    "loadSettings": "Load settings",
+    "from": {
+      "label": "Who can notify me",
+      "all": "Anyone (except muted)",
+      "follows": "People I follow",
+      "none": "Nobody",
+      "followsNote": "\"People I follow\" uses your follow list (kind 3): lumilumi sends it to the gateway only while a category uses it."
+    },
+    "lists": {
+      "label": "Your lists at the gateway",
+      "kind3": "Follow list (kind 3)",
+      "kind10000": "Mute list (kind 10000)",
+      "kind10002": "Relay list (kind 10002)",
+      "held": "held, from {date}",
+      "notHeld": "not held",
+      "kind3NotNeeded": "not sent: only needed while a category uses \"People I follow\"",
+      "missing3": "Your follow list is not at the gateway yet: \"People I follow\" lets nobody notify you until it is.",
+      "missing10000": "Your mute list is not at the gateway yet: muted accounts can still notify you until it is.",
+      "missingOther": "A list the gateway needs is not there yet (kind {kind}).",
+      "lastSynced": "Last synced: {date} ({outcome})",
+      "lastSent": "sent: {kinds}",
+      "neverSynced": "Last synced: never",
+      "ok": "OK",
+      "partial": "a list is too large for the gateway",
+      "failed": "failed: {reason}",
+      "syncNow": "Sync now",
+      "syncing": "Syncing...",
+      "noLists": "No lists were found on your relays.",
+      "upToDate": "Nothing to send: the gateway already has the latest of the lists it uses.",
+      "auto": "Send my follow and mute lists to the gateway automatically when lumilumi loads or changes them (this device)"
+    }
   }
 }

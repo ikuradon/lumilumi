@@ -3,6 +3,7 @@
   import { t as _ } from "@konemono/svelte5-i18n";
   import type {
     DmConsent,
+    FromValue,
     NostrPush,
     Outcome,
     PublicCategory,
@@ -13,6 +14,18 @@
   import { shortNpub } from "#lib/push/tap.ts";
   import { loadPush } from "#lib/push/lazy.ts";
   import { pilotGateway } from "#lib/push/pilot.ts";
+  import {
+    fromChoice,
+    fromOf,
+    fromWith,
+    offeredFrom,
+    usesFollows,
+  } from "#lib/push/senderFilter.ts";
+  import {
+    autoSyncOn,
+    setAutoSync,
+    syncListsNow,
+  } from "#lib/push/listSync.ts";
 
   let push: NostrPush | undefined = $state.raw();
   let s: PushState | undefined = $state.raw();
@@ -66,6 +79,17 @@
       s.desired?.dm === false &&
       !busy,
   );
+  /** Sender filter values the gateway offers (and lumilumi words). */
+  let offered = $derived(offeredFrom(gateway));
+  let showFrom = $derived(fromChoice(offered));
+  /** Lists are fed automatically (device setting). */
+  let autoSync = $state(true);
+  let syncing = $state(false);
+  /** A category uses "people I follow": kind 3 is sent to the gateway only then. */
+  let follows = $derived(usesFollows(s?.desired ?? s?.applied));
+  const LIST_KINDS = [3, 10000, 10002];
+  const listDate = (ms: number) => new Date(ms).toLocaleString();
+
   /** The field shows another gateway than the loaded one. */
   let edited = $derived(!!gateway && gatewayInput.trim() !== gateway.origin);
 
@@ -80,6 +104,7 @@
   });
 
   onMount(() => {
+    autoSync = autoSyncOn();
     let off = () => {};
     let unmounted = false;
     loadPush().then(async (p) => {
@@ -171,6 +196,37 @@
     input.checked = !on;
     const rest = chosen.filter((c) => c !== category);
     run((p) => p.setCategories(on ? [...rest, category] : rest));
+  };
+
+  const onFromChange = (category: PublicCategory, e: Event) => {
+    const select = e.currentTarget as HTMLSelectElement;
+    const value = select.value as FromValue;
+    // The menu follows the state (changed once the manager stored the choice).
+    select.value = fromOf(category, s?.desired, s?.applied);
+    run((p) => p.setFrom(fromWith(s?.desired?.from, category, value)));
+  };
+
+  const onAutoSyncChange = (e: Event) => {
+    autoSync = (e.currentTarget as HTMLInputElement).checked;
+    setAutoSync(autoSync);
+  };
+
+  const syncNow = async () => {
+    syncing = true;
+    error = undefined;
+    info = undefined;
+    try {
+      const out = await syncListsNow();
+      if (!out) {
+        info = $_("push.lists.noLists");
+      } else if (!out.ok) {
+        error = outcomeText(out);
+      } else if (out.value === null) {
+        info = $_("push.lists.upToDate");
+      }
+    } finally {
+      syncing = false;
+    }
   };
 
   const onDmChange = (e: Event) => {
@@ -337,16 +393,35 @@
           <fieldset class="flex flex-col gap-1" disabled={busy || notLoaded}>
             <legend class="font-bold">{$_("push.categories.label")}</legend>
             {#each gateway.categories as category (category)}
-              <label class="flex gap-2 items-center">
-                <input
-                  type="checkbox"
-                  class="rounded-checkbox"
-                  checked={chosen.includes(category)}
-                  onchange={(e) => onCategoryChange(category, e)}
-                />
-                {$_(`push.categories.${category}`)}
-              </label>
+              <div class="flex gap-2 items-center flex-wrap">
+                <label class="flex gap-2 items-center">
+                  <input
+                    type="checkbox"
+                    class="rounded-checkbox"
+                    checked={chosen.includes(category)}
+                    onchange={(e) => onCategoryChange(category, e)}
+                  />
+                  {$_(`push.categories.${category}`)}
+                </label>
+                {#if showFrom}
+                  <!-- 通知する相手（ゲートウェイが対応している値のみ） -->
+                  <select
+                    class="h-8 rounded-md px-1 border border-magnum-500 bg-transparent disabled:opacity-50"
+                    aria-label={`${$_(`push.categories.${category}`)}: ${$_("push.from.label")}`}
+                    value={fromOf(category, s.desired, s.applied)}
+                    disabled={!chosen.includes(category)}
+                    onchange={(e) => onFromChange(category, e)}
+                  >
+                    {#each offered as value (value)}
+                      <option {value}>{$_(`push.from.${value}`)}</option>
+                    {/each}
+                  </select>
+                {/if}
+              </div>
             {/each}
+            {#if showFrom && offered.includes("follows")}
+              <p class="text-neutral-500 text-xs">{$_("push.from.followsNote")}</p>
+            {/if}
           </fieldset>
 
           {#if gateway.dmOffered}
@@ -391,6 +466,15 @@
           {/if}
 
           <p class="text-neutral-500 text-xs">{$_("push.preview")}</p>
+          <label class="flex gap-2 items-center text-sm">
+            <input
+              type="checkbox"
+              class="rounded-checkbox"
+              checked={autoSync}
+              onchange={onAutoSyncChange}
+            />
+            {$_("push.lists.auto")}
+          </label>
         {/if}
 
         {#if s.status === "on"}
@@ -399,6 +483,65 @@
             <p>
               {$_("push.status.label")}: {$_(`push.status.${s.applied.status}`)}
             </p>
+          {/if}
+          {#if s.lists}
+            <!-- ゲートウェイにあるリスト（フォロー・ミュート・リレー） -->
+            {@const lists = s.lists}
+            <div class="flex flex-col gap-1">
+              <p class="font-bold">{$_("push.lists.label")}</p>
+              <ul class="text-sm">
+                {#each LIST_KINDS as kind (kind)}
+                  {@const held = lists.held.find((l) => l.kind === kind)}
+                  <li>
+                    {$_(`push.lists.kind${kind}`)}:
+                    {#if held}
+                      {$_("push.lists.held", {
+                        date: listDate(held.createdAt * 1000),
+                      })}
+                    {:else if kind === 3 && !follows}
+                      {$_("push.lists.kind3NotNeeded")}
+                    {:else}
+                      {$_("push.lists.notHeld")}
+                    {/if}
+                  </li>
+                {/each}
+              </ul>
+              {#each lists.missing as kind (kind)}
+                <p class="text-red-500 text-sm">
+                  {kind === 3 || kind === 10000
+                    ? $_(`push.lists.missing${kind}`)
+                    : $_("push.lists.missingOther", { kind: String(kind) })}
+                </p>
+              {/each}
+              <p class="text-neutral-500 text-xs">
+                {#if lists.last}
+                  {$_("push.lists.lastSynced", {
+                    date: listDate(lists.last.at),
+                    outcome:
+                      lists.last.outcome === "ok"
+                        ? $_("push.lists.ok")
+                        : lists.last.outcome === "partial"
+                          ? $_("push.lists.partial")
+                          : $_("push.lists.failed", {
+                              reason: lists.last.outcome,
+                            }),
+                  })}
+                  {#if lists.last.sent.length > 0}
+                    / {$_("push.lists.lastSent", {
+                      kinds: lists.last.sent.join(", "),
+                    })}
+                  {/if}
+                {:else}
+                  {$_("push.lists.neverSynced")}
+                {/if}
+              </p>
+              <button
+                class="h-8 px-2 w-fit rounded-md border border-magnum-300 disabled:opacity-25"
+                disabled={busy || syncing}
+                onclick={syncNow}
+                >{$_(syncing ? "push.lists.syncing" : "push.lists.syncNow")}</button
+              >
+            </div>
           {/if}
           <div class="flex gap-2 flex-wrap">
             <button

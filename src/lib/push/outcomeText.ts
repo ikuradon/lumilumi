@@ -62,6 +62,9 @@ export const outcomeText = (o: FailOutcome): OutcomeText => {
       if (o.detail === "notEnabled") {
         return { key: "push.error.notEnabled" };
       }
+      if (o.detail === "notOffered") {
+        return { key: "push.error.notOffered" };
+      }
       if (o.detail === "notAGateway") {
         return { key: "push.error.notAGateway" };
       }

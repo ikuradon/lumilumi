@@ -21,6 +21,7 @@ import { getKind10002Key } from "#lib/func/localStorageKeys.ts";
 import { accountReadRelays, clickRoute, waitReadRelays } from "./tap";
 import { importLegacyPrefs } from "./legacyPrefs";
 import { nostrLoginPresence } from "./signerState";
+import { startListSync } from "./listSync";
 
 export const pushSupported = (): boolean =>
   typeof window !== "undefined" &&
@@ -72,6 +73,8 @@ const create = (): NostrPush => {
     // Codes only, also one line per tap (`tap warm event target`).
     log: (op, summary) => console.log(`push: ${op} ${summary}`),
   });
+  // The user's follow, mute and relay lists, as lumilumi loads and changes them.
+  startListSync(push);
   let legacy: "idle" | "busy" | "done" = "idle";
   push.subscribe(() => {
     if (legacy !== "idle") {
