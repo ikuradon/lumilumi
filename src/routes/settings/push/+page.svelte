@@ -57,10 +57,14 @@
   /**
    * The gateway still sends DM, the choice is off: a DM registration taken over from the
    * pilot (consent is never taken over), or a turn-off of DM that failed. Every turn-off
-   * passes through this state, so not while an operation runs.
+   * passes through this state, so not while an operation runs. Only where the gateway may
+   * offer DM: elsewhere it delivers none, and the next edit removes the stored DM.
    */
   let dmStillOn = $derived(
-    s?.applied?.dm === true && s.desired?.dm === false && !busy,
+    gateway?.dmOffered !== false &&
+      s?.applied?.dm === true &&
+      s.desired?.dm === false &&
+      !busy,
   );
   /** The field shows another gateway than the loaded one. */
   let edited = $derived(!!gateway && gatewayInput.trim() !== gateway.origin);
