@@ -33,6 +33,8 @@ const cases: [FailOutcome, string][] = [
   [fail("cancelled", { detail: "staleConsent" }), "push.error.staleConsent"],
   [fail("cancelled", { detail: "gatewayChanged" }), "push.error.stale"],
   [fail("retryLater", { detail: "network" }), "push.error.retryLater"],
+  [classifyError(new NostrPushError(503, { error: "capacity" })), "push.error.full"],
+  [classifyError(new NostrPushError(502, { error: "bad gateway" })), "push.error.retryLater"],
   [fail("refused", { detail: "gatewayInUse" }), "push.gateway.inUse"],
   [fail("refused", { detail: "notEnabled" }), "push.error.notEnabled"],
   [fail("refused", { detail: "invalidGateway" }), "push.error.invalidGateway"],

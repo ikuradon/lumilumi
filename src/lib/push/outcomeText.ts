@@ -47,7 +47,13 @@ export const outcomeText = (o: FailOutcome): OutcomeText => {
               : "push.error.cancelled",
       };
     case "retryLater":
-      return { key: "push.error.retryLater" };
+      // A full gateway answers 503 (the reference gateway's `capacity`).
+      return {
+        key:
+          o.gateway?.status === 503
+            ? "push.error.full"
+            : "push.error.retryLater",
+      };
     case "refused":
       if (o.detail === "gatewayInUse") {
         return { key: "push.gateway.inUse" };
