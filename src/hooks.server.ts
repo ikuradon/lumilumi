@@ -67,8 +67,6 @@ const SECURITY_HEADERS: Record<string, string> = {
     "frame-ancestors 'none'",
     "frame-src https://www.youtube.com https://www.youtube-nocookie.com https://twitter.com https://platform.twitter.com https://bsky.app",
   ].join("; "),
-  // pilot ビルドは検索に載せない（静的ファイルには _headers で付く。vite.config.ts）
-  ...(pushPilot ? { "X-Robots-Tag": "noindex, nofollow" } : {}),
 };
 
 function applySecurityHeaders(response: Response): void {
@@ -77,7 +75,17 @@ function applySecurityHeaders(response: Response): void {
   }
 }
 
-export const handle: Handle = async ({ event, resolve }) => {
+// pilot ビルドは検索に載せない：早期に返すレスポンスも含め全部に付ける
+// （静的ファイルには _headers で付く。vite.config.ts）
+export const handle: Handle = async (input) => {
+  const response = await handleRequest(input);
+  if (pushPilot) {
+    response.headers.set("X-Robots-Tag", "noindex, nofollow");
+  }
+  return response;
+};
+
+const handleRequest: Handle = async ({ event, resolve }) => {
   // CSRF保護（Web Share Target以外のPOSTリクエスト）
   const isShareTarget =
     event.url.pathname === "/post" && event.request.method === "POST";

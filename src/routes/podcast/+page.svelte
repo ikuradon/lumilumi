@@ -1,5 +1,6 @@
 <script lang="ts">
   import { t as _ } from "@konemono/svelte5-i18n";
+  import { appTitle } from "#lib/push/pilot.ts";
   import { MicSignal } from "@lucide/svelte";
 
   import PodcastShowCard from "#lib/components/Podcast/PodcastShowCard.svelte";
@@ -25,7 +26,7 @@
 </script>
 
 <svelte:head>
-  <title>{$_("podcast.title")} - Lumilumi</title>
+  <title>{$_("podcast.title")} - {appTitle}</title>
 </svelte:head>
 
 <section class="p-2">

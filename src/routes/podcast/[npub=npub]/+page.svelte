@@ -1,5 +1,6 @@
 <script lang="ts">
   import { t as _ } from "@konemono/svelte5-i18n";
+  import { appTitle } from "#lib/push/pilot.ts";
   import { nip19 } from "nostr-tools";
   import { page } from "$app/state";
 
@@ -21,7 +22,7 @@
 </script>
 
 <svelte:head>
-  <title>{$_("podcast.title")} - Lumilumi</title>
+  <title>{$_("podcast.title")} - {appTitle}</title>
 </svelte:head>
 
 {#if pubkey}

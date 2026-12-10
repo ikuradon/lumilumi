@@ -15,6 +15,10 @@ The output is `.svelte-kit/cloudflare/` (worker `_worker.js` and the static asse
 directory `npm run build` writes. Do not use `npm run deploy` for the pilot: it runs the
 normal build.
 
+Always give the pilot Worker its own name when deploying (`wrangler deploy --name <pilot
+worker>` or a config of its own): the name in `wrangler.jsonc` is lumilumi's, and a deploy
+without an override replaces lumilumi itself with the pilot.
+
 ## What the pilot mode changes
 
 | | normal build | pilot build |

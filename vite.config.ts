@@ -27,8 +27,13 @@ const pilotGateway = (mode: string): string => {
     return "";
   }
   const url = process.env.PUSH_PILOT_GATEWAY || PILOT_GATEWAY;
-  const origin = new URL(url).origin;
-  if (origin === "null" || !/^https?:$/.test(new URL(url).protocol)) {
+  const parsed = new URL(url);
+  const origin = parsed.origin;
+  // The origin goes into the CSP as is: a plain host name or IP literal only.
+  if (
+    !/^https?:$/.test(parsed.protocol) ||
+    !/^([a-z0-9.-]+|\[[0-9a-f:.]+\])$/i.test(parsed.hostname)
+  ) {
     throw new Error(`PUSH_PILOT_GATEWAY is not an http(s) origin: ${url}`);
   }
   return origin;
