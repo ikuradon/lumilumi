@@ -47,10 +47,11 @@ export const outcomeText = (o: FailOutcome): OutcomeText => {
               : "push.error.cancelled",
       };
     case "retryLater":
-      // A full gateway answers 503 (the reference gateway's `capacity`).
+      // A full gateway (the reference gateway's 503 `capacity`). The SDK keeps only the NIP's
+      // codes in `gateway.code`; the gateway's own code is on the cause, compared only.
       return {
         key:
-          o.gateway?.status === 503
+          (o.cause as { code?: unknown } | undefined)?.code === "capacity"
             ? "push.error.full"
             : "push.error.retryLater",
       };
