@@ -1,7 +1,7 @@
 # Vendored nostr-push packages
 
 These tarballs are the unmodified `pnpm pack` output of three packages from
-[ikuradon/nostr-push](https://github.com/ikuradon/nostr-push), commit `8fccd1a`:
+[ikuradon/nostr-push](https://github.com/ikuradon/nostr-push), commit `897fbb7`:
 
 | File | Package |
 | --- | --- |

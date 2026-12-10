@@ -44,11 +44,15 @@ const tab = (over: TestPushOverrides = {}): TestPush =>
     ...over,
   });
 
-/** What the pilot's `enablePush` did: L1 create, then its own prefs. */
+/**
+ * What the pilot's `enablePush` did: L1 create, then its own prefs. `sent`: the categories the
+ * gateway got (default `categories`; a gateway refuses one it does not advertise).
+ */
 const pilotEnable = async (
   t: TestPush,
   storage: Storage,
   categories: string[],
+  sent: string[] = categories,
 ) => {
   const { gateway: gw, signer } = t;
   const client = new NostrPushClient({
@@ -66,7 +70,7 @@ const pilotEnable = async (
     subscription,
     vapidPublicKey: meta.vapid_public_key,
     preferences: {
-      categories: categories as never,
+      categories: sent as never,
     },
   });
   storage.setItem(
@@ -98,7 +102,7 @@ describe("pilot users after the update", () => {
     const c = setup();
     const settings = await pilotEnable(c, c.storage, [
       "reply",
-      "zap",
+      "mention",
       "dm",
     ]);
     const { push } = c;
@@ -109,7 +113,7 @@ describe("pilot users after the update", () => {
     // DM is not taken over as consented: the push server still sends it, the choice is
     // off until the user agrees again (the page's DM notice).
     expect(push.state.desired).toEqual({
-      categories: ["reply", "zap"],
+      categories: ["reply", "mention"],
       dm: false,
     });
     expect(push.state.applied?.dm).toBe(true);
@@ -164,11 +168,13 @@ describe("pilot users after the update", () => {
 
   it("an enabled pilot registration whose records are gone: its categories, never DM", async () => {
     const c = setup();
-    await pilotEnable(c, c.storage, [
-      "mention",
-      "dm",
-      "bogus",
-    ]);
+    // Stored prefs with a category the app does not know (the gateway got the others).
+    await pilotEnable(
+      c,
+      c.storage,
+      ["mention", "dm", "bogus"],
+      ["mention", "dm"],
+    );
     // The site data of IndexedDB was cleared, localStorage kept.
     const { push } = tab({
       gateway: c.gw,
