@@ -2,6 +2,7 @@ import type { Handle } from "@sveltejs/kit/hooks";
 import { setLocale, locale, waitLocale } from "@konemono/svelte5-i18n";
 import { get } from "svelte/store";
 import { dev } from "$app/env";
+import { pilotGateway, pushPilot } from "#lib/push/pilot.ts";
 
 const allowedOrigins = ["https://lumilumi.vercel.app", "https://lumilumi.app"];
 
@@ -55,8 +56,10 @@ const SECURITY_HEADERS: Record<string, string> = {
     "style-src 'self' 'unsafe-inline'",
     "img-src 'self' data: https:",
     "media-src 'self' https: data: blob:",
-    // dev のみ: ローカルの nostr-push ゲートウェイ（http://localhost）へ接続できるようにする
-    `connect-src 'self' ws: wss: https: blob:${dev ? " http://localhost:* http://127.0.0.1:*" : ""}`,
+    // dev のみ: ローカルの nostr-push ゲートウェイ（http://localhost）へ接続できるようにする。
+    // pilot ビルドはそのゲートウェイを明示する（https: に含まれる。PUSH_PILOT_GATEWAY で
+    // ローカルの http ゲートウェイを指定したテスト用ビルドではそれを許可する）
+    `connect-src 'self' ws: wss: https: blob:${dev ? " http://localhost:* http://127.0.0.1:*" : ""}${pilotGateway ? ` ${pilotGateway}` : ""}`,
     "font-src 'self' data: https:",
     "object-src 'none'",
     "base-uri 'self'",
@@ -64,6 +67,8 @@ const SECURITY_HEADERS: Record<string, string> = {
     "frame-ancestors 'none'",
     "frame-src https://www.youtube.com https://www.youtube-nocookie.com https://twitter.com https://platform.twitter.com https://bsky.app",
   ].join("; "),
+  // pilot ビルドは検索に載せない（静的ファイルには _headers で付く。vite.config.ts）
+  ...(pushPilot ? { "X-Robots-Tag": "noindex, nofollow" } : {}),
 };
 
 function applySecurityHeaders(response: Response): void {

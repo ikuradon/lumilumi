@@ -77,6 +77,7 @@
   import LoginUserContacts from "#lib/components/renderSnippets/nostr/LoginUserContacts.svelte";
   import { saveLocalStorage } from "#lib/func/storage.ts";
   import { nostrLoginPresence } from "#lib/push/signerState.ts";
+  import { appTitle } from "#lib/push/pilot.ts";
   import {
     followPushAccount,
     loadPush,
@@ -354,7 +355,7 @@
 
 <!-- ヘッダーメタ情報 -->
 <svelte:head>
-  <title>Lumilumi</title>
+  <title>{appTitle}</title>
 
   <meta
     property="og:title"

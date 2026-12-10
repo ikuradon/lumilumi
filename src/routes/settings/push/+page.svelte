@@ -12,11 +12,13 @@
   import { outcomeText, type OutcomeText } from "#lib/push/outcomeText.ts";
   import { shortNpub } from "#lib/push/tap.ts";
   import { loadPush } from "#lib/push/lazy.ts";
+  import { pilotGateway } from "#lib/push/pilot.ts";
 
   let push: NostrPush | undefined = $state.raw();
   let s: PushState | undefined = $state.raw();
   let unsupported: "installRequired" | "unsupported" | undefined = $state();
-  let gatewayInput = $state("");
+  // The pilot build offers its gateway; the state's gateway replaces it once known.
+  let gatewayInput = $state(pilotGateway);
   /** The DM statements are shown: the consent token made when they were. */
   let dmConsent: DmConsent | undefined = $state.raw();
   let dmConsentOpen = $derived(!!dmConsent);
