@@ -25,6 +25,7 @@ import { verifier as cryptoVerifier } from "@rx-nostr/crypto";
 import { get } from "svelte/store";
 import { emojiShortcodeRegex, nip33Regex } from "./regex";
 import { verifier } from "#lib/stores/globalRunes.svelte.ts";
+import { rememberPrivateTags } from "#lib/push/privateMuteCache.ts";
 
 export function setTheme(theme: Theme) {
   if (
@@ -342,7 +343,10 @@ export async function decryptContent(
           event.pubkey,
           event.content,
         );
-    return privateTagsJson ? JSON.parse(privateTagsJson) : null;
+    const tags = privateTagsJson ? JSON.parse(privateTagsJson) : null;
+    // The push private mute feed reuses it instead of decrypting again.
+    rememberPrivateTags(event.content, tags);
+    return tags;
   } catch (error) {
     console.log("Failed to decrypt content:", error);
     return null;
@@ -361,6 +365,9 @@ export async function encryptPrvTags(
     const privateString = await (
       window?.nostr as Nostr.Nip07.Nostr
     )?.nip44?.encrypt(pubkey, JSON.stringify(prvTags));
+    if (privateString) {
+      rememberPrivateTags(privateString, prvTags);
+    }
     return privateString;
   } catch (error) {
     console.error("Failed to decrypt content:", error);

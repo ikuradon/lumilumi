@@ -3,7 +3,8 @@
  * relay list from the query cache (`["naddr", "<kind>:<pubkey>:"]`, filled from localStorage
  * and the relays at load, and set when lumilumi publishes a follow), the mute list from the
  * `mutes` store (localStorage, the mute sync and lumilumi's own mute edits). No relay reads
- * except the "Sync now" button. Loaded with the manager (lazily).
+ * except the "Sync now" button. The private tags of the mute list go to `setPrivateMutes`
+ * once the user opted in (`./privateMutes`). Loaded with the manager (lazily).
  */
 import type { NostrPush } from "@nostr-push/sdk/manager/core";
 import { latestEach, type EventPacket } from "rx-nostr";
@@ -18,6 +19,12 @@ import {
   readAutoSync,
   writeAutoSync,
 } from "./lists";
+import {
+  type Decrypter,
+  PrivateMuteFeeder,
+  type PrivateMuteResult,
+  type PrivateMuteView,
+} from "./privateMutes";
 
 const HEX_PUBKEY = /^[0-9a-f]{64}$/;
 
@@ -39,6 +46,13 @@ const cachedKind = (key: readonly unknown[]): number | undefined => {
 };
 
 let feeder: ListFeeder | undefined;
+let privateFeeder: PrivateMuteFeeder | undefined;
+
+/** lumilumi's signer (nostr-login's `window.nostr`), for decrypting the mute list. */
+const signer = (): Decrypter | undefined =>
+  typeof window === "undefined"
+    ? undefined
+    : ((window as { nostr?: Decrypter }).nostr ?? undefined);
 
 /** What lumilumi has now: the account's follow, relay and mute lists. */
 const loaded = (account: string): unknown[] => [
@@ -55,6 +69,7 @@ const offerLoaded = (): void => {
       feeder.offer(e);
     }
   }
+  void privateFeeder?.offer(get(mutes)?.event);
 };
 
 /**
@@ -66,21 +81,30 @@ export const startListSync = (push: NostrPush): void => {
   if (feeder) {
     return;
   }
-  feeder = new ListFeeder(push, {
+  const auto = () =>
+    push.getSnapshot().status === "on" && readAutoSync(storage());
+  feeder = new ListFeeder(push, { account: loginAccount, auto });
+  privateFeeder = new PrivateMuteFeeder(push, {
     account: loginAccount,
-    auto: () =>
-      push.getSnapshot().status === "on" && readAutoSync(storage()),
+    auto,
+    signer,
+    storage,
   });
   queryClient.getQueryCache().subscribe((e) => {
     if (e.type === "updated" && cachedKind(e.query.queryKey) !== undefined) {
       feeder?.offer((e.query.state.data as EventPacket | undefined)?.event);
     }
   });
-  mutes.subscribe((m) => feeder?.offer(m?.event));
-  // Turned on, or another account (on): its lists, as far as loaded.
+  mutes.subscribe((m) => {
+    feeder?.offer(m?.event);
+    void privateFeeder?.offer(m?.event);
+  });
+  // Turned on, another account (on), or private mutes opted in or stale at the gateway: its
+  // lists, as far as loaded.
   let seen = "";
   push.subscribe((s) => {
-    const now = `${s.account ?? ""} ${s.status}`;
+    const pm = s.privateMutes;
+    const now = `${s.account ?? ""} ${s.status} ${pm?.on} ${pm?.stale}`;
     if (now !== seen) {
       seen = now;
       offerLoaded();
@@ -105,10 +129,15 @@ export const setAutoSync = (on: boolean): void => {
  * SDK, also with auto sync off. `undefined`: no list found (or not started, signed out).
  */
 export const syncListsNow = async (): Promise<
-  Awaited<ReturnType<NostrPush["updateLists"]>> | undefined
+  | {
+      lists: Awaited<ReturnType<NostrPush["updateLists"]>> | undefined;
+      /** The private mutes (`undefined`: not opted in, or no mute list). */
+      privateMutes: PrivateMuteResult | undefined;
+    }
+  | undefined
 > => {
   const account = loginAccount();
-  if (!feeder || !account) {
+  if (!feeder || !privateFeeder || !account) {
     return undefined;
   }
   let read: EventPacket[] = [];
@@ -124,5 +153,25 @@ export const syncListsNow = async (): Promise<
   } catch {
     // No relays: what lumilumi has loaded.
   }
-  return feeder.sync([...read.map((p) => p.event), ...loaded(account)]);
+  const events = [...read.map((p) => p.event), ...loaded(account)];
+  const lists = await feeder.sync(events);
+  return { lists, privateMutes: await privateFeeder.sync(events) };
+};
+
+/** The private mute feed's view (pending, last attempt) for the settings screen. */
+export const watchPrivateMutes = (
+  listener: (v: PrivateMuteView) => void,
+): (() => void) => privateFeeder?.subscribe(listener) ?? (() => {});
+
+/**
+ * The opt-in toggle, after the user agreed to the statements: the private tags of the mute
+ * list lumilumi has (decrypted with the signer if needed). Off clears them at the gateway.
+ */
+export const setPrivateMutesOn = (
+  on: boolean,
+): ReturnType<PrivateMuteFeeder["optIn"]> | undefined => {
+  if (!privateFeeder) {
+    return undefined;
+  }
+  return on ? privateFeeder.optIn(get(mutes)?.event) : privateFeeder.optOut();
 };

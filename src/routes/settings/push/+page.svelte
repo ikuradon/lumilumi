@@ -26,8 +26,11 @@
   import {
     autoSyncOn,
     setAutoSync,
+    setPrivateMutesOn,
     syncListsNow,
+    watchPrivateMutes,
   } from "#lib/push/listSync.ts";
+  import type { PrivateMuteView } from "#lib/push/privateMutes.ts";
 
   let push: NostrPush | undefined = $state.raw();
   let s: PushState | undefined = $state.raw();
@@ -102,6 +105,39 @@
     return $_(t.key, t.params);
   };
 
+  /** The private mute feed (pending list, last attempt). */
+  let privateView: PrivateMuteView | undefined = $state.raw();
+  /** The private mute statements are shown (before opting in). */
+  let privateConsentOpen = $state(false);
+  let pm = $derived(s?.privateMutes ?? null);
+  /**
+   * The opt-in is offered where the gateway takes private mutes; also shown while on or
+   * clearing at a gateway that stopped offering them, so the user can turn it off.
+   */
+  let showPrivate = $derived(
+    !!pm && (!!gateway?.privateMutes || pm.on || pm.clearing),
+  );
+  /** Which note says what applies to notifications. */
+  let mutesNote = $derived(
+    pm?.on
+      ? "push.lists.privateMutesOn"
+      : gateway?.privateMutes
+        ? "push.lists.privateMutesOff"
+        : "push.lists.publicMutesOnly",
+  );
+  /** The result of the last private mute send in words. */
+  const privateLast = (v: PrivateMuteView) => {
+    const last = v.last;
+    if (!last) {
+      return "";
+    }
+    if (last.result === "failed") {
+      const t = outcomeText(last.outcome);
+      return $_("push.lists.failed", { reason: $_(t.key, t.params) });
+    }
+    return $_(`push.privateMutes.${last.result}`);
+  };
+
   /** The field shows another gateway than the loaded one. */
   let edited = $derived(!!gateway && gatewayInput.trim() !== gateway.origin);
 
@@ -112,6 +148,7 @@
     if (key !== consentFor) {
       consentFor = key;
       dmConsent = undefined;
+      privateConsentOpen = false;
     }
   });
 
@@ -128,6 +165,7 @@
         return;
       }
       push = p;
+      const offPrivate = watchPrivateMutes((v) => (privateView = v));
       let shownOrigin: string | undefined;
       off = p.subscribe((next) => {
         // The gateway loaded (also by the upkeep or a refresh): an error about it is stale.
@@ -143,6 +181,11 @@
         shownOrigin = origin;
         s = next;
       });
+      const offState = off;
+      off = () => {
+        offState();
+        offPrivate();
+      };
     });
     return () => {
       unmounted = true;
@@ -231,14 +274,23 @@
     info = undefined;
     try {
       const out = await syncListsNow();
-      if (!out) {
+      const lists = out?.lists;
+      const priv = out?.privateMutes;
+      if (!lists && !priv) {
         info = $_("push.lists.noLists");
-      } else if (!out.ok) {
-        error = outcomeText(out);
-      } else if (out.value === null) {
+      } else if (lists && !lists.ok) {
+        error = outcomeText(lists);
+      } else if (priv?.result === "failed") {
+        error = outcomeText(priv.outcome);
+      } else if (priv?.result === "decryptFailed") {
+        error = { key: "push.privateMutes.decryptFailed" };
+      } else if (
+        (!lists || lists.value === null) &&
+        priv?.result !== "sent"
+      ) {
         // Nothing was sent: "up to date" only when the gateway lacks no needed list.
         info = $_(
-          s?.lists?.missing.length
+          s?.lists?.missing.length || s?.privateMutes?.stale
             ? "push.lists.nothingNew"
             : "push.lists.upToDate",
         );
@@ -246,6 +298,31 @@
     } finally {
       syncing = false;
     }
+  };
+
+  const onPrivateChange = (e: Event) => {
+    const input = e.currentTarget as HTMLInputElement;
+    const on = input.checked;
+    // The box follows the state (changed once the gateway took the choice).
+    input.checked = !on;
+    if (on) {
+      privateConsentOpen = true;
+    } else {
+      privateConsentOpen = false;
+      turnPrivate(false);
+    }
+  };
+
+  const turnPrivate = (on: boolean) => {
+    privateConsentOpen = false;
+    run(async () => {
+      const out = await setPrivateMutesOn(on);
+      if (out && "decryptFailed" in out) {
+        error = { key: "push.privateMutes.decryptFailed" };
+        return { ok: true as const, value: undefined };
+      }
+      return out ?? { ok: true as const, value: undefined };
+    });
   };
 
   const onDmChange = (e: Event) => {
@@ -508,7 +585,7 @@
             {@const lists = s.lists}
             <div class="flex flex-col gap-1">
               <p class="font-bold">{$_("push.lists.label")}</p>
-              <p class="text-neutral-500 text-xs">{$_("push.lists.publicMutesOnly")}</p>
+              <p class="text-neutral-500 text-xs">{$_(mutesNote)}</p>
               <ul class="text-sm">
                 {#each LIST_KINDS as kind (kind)}
                   {@const held = lists.held.find((l) => l.kind === kind)}
@@ -561,6 +638,75 @@
                 onclick={syncNow}
                 >{$_(syncing ? "push.lists.syncing" : "push.lists.syncNow")}</button
               >
+            </div>
+          {/if}
+          {#if showPrivate && pm}
+            <!-- 非公開ミュート（明示的な同意が必要、既定はオフ） -->
+            <div class="flex flex-col gap-1">
+              <label class="flex gap-2 items-center">
+                <input
+                  type="checkbox"
+                  class="rounded-checkbox"
+                  checked={pm.on}
+                  disabled={busy || syncing || (!pm.on && !gateway?.privateMutes)}
+                  onchange={onPrivateChange}
+                />
+                {$_("push.privateMutes.label")}
+              </label>
+              {#if privateConsentOpen}
+                <div
+                  class="flex flex-col gap-2 border rounded-md border-magnum-500/50 p-3"
+                  role="alertdialog"
+                  aria-labelledby="push-private-consent"
+                >
+                  <p id="push-private-consent" class="font-bold">
+                    {$_("push.privateMutes.consentTitle")}
+                  </p>
+                  <ul class="list-disc pl-5 text-sm">
+                    <li>{$_("push.privateMutes.operatorReads")}</li>
+                    <li>{$_("push.privateMutes.onlyPubkeys")}</li>
+                    <li>{$_("push.privateMutes.signer")}</li>
+                  </ul>
+                  <div class="flex gap-2">
+                    <button
+                      class="h-8 px-2 rounded-md bg-magnum-600 font-medium text-magnum-100 hover:opacity-75 active:opacity-50 disabled:opacity-25"
+                      disabled={busy}
+                      onclick={() => turnPrivate(true)}
+                      >{$_("push.privateMutes.agree")}</button
+                    >
+                    <button
+                      class="h-8 px-2 rounded-md border border-magnum-300"
+                      onclick={() => (privateConsentOpen = false)}
+                      >{$_("push.privateMutes.cancel")}</button
+                    >
+                  </div>
+                </div>
+              {/if}
+              {#if pm.clearing}
+                <p class="text-red-500 text-sm">{$_("push.privateMutes.clearing")}</p>
+                <button
+                  class="h-8 px-2 w-fit rounded-md border border-magnum-300 disabled:opacity-25"
+                  disabled={busy}
+                  onclick={() => turnPrivate(false)}
+                  >{$_("push.privateMutes.retryOff")}</button
+                >
+              {:else if pm.on && privateView?.pending}
+                <p class="text-red-500 text-sm">{$_("push.privateMutes.pending")}</p>
+              {:else if pm.on && pm.stale}
+                <p class="text-red-500 text-sm">{$_("push.privateMutes.stale")}</p>
+              {:else if pm.on}
+                <p class="text-neutral-500 text-xs">
+                  {$_(pm.held ? "push.privateMutes.held" : "push.privateMutes.none")}
+                </p>
+              {/if}
+              {#if pm.on && privateView?.last}
+                <p class="text-neutral-500 text-xs">
+                  {$_("push.privateMutes.last", {
+                    date: listDate(privateView.last.at),
+                    outcome: privateLast(privateView),
+                  })}
+                </p>
+              {/if}
             </div>
           {/if}
           <div class="flex gap-2 flex-wrap">

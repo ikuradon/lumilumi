@@ -594,7 +594,8 @@
       "invalidGateway": "Enter a valid gateway URL.",
       "notAGateway": "There is no nostr-push gateway at this URL. Check the URL.",
       "limit": "This account has too many registrations at the gateway. Remove old ones first.",
-      "notOffered": "The gateway does not offer this choice."
+      "notOffered": "The gateway does not offer this choice.",
+      "noNip44": "Your signer cannot encrypt with NIP-44, which private mutes need."
     },
     "tap": {
       "title": "Notification",
@@ -639,7 +640,9 @@
     },
     "lists": {
       "label": "Your lists at the gateway",
-      "publicMutesOnly": "Only public mutes apply to notifications. Mutes added in lumilumi are private (encrypted): the gateway cannot read them, so those accounts can still notify you.",
+      "publicMutesOnly": "Only public mutes apply to notifications. Mutes added in lumilumi are private (encrypted), and this gateway does not take private mutes, so those accounts can still notify you.",
+      "privateMutesOff": "Only public mutes apply to notifications now. Mutes added in lumilumi are private (encrypted): those accounts can still notify you unless you turn on \"Apply my private mutes\" below.",
+      "privateMutesOn": "Public mutes and the accounts you mute privately apply to notifications. Muted words and threads do not.",
       "kind3": "Follow list (kind 3)",
       "kind10000": "Mute list (kind 10000)",
       "kind10002": "Relay list (kind 10002)",
@@ -661,6 +664,27 @@
       "upToDate": "Nothing to send: the gateway already has the latest of the lists it uses.",
       "nothingNew": "Nothing new was found to send.",
       "auto": "Send my follow and mute lists to the gateway automatically when lumilumi loads or changes them (this device)"
+    },
+    "privateMutes": {
+      "label": "Apply my private mutes to notifications",
+      "consentTitle": "Before you apply your private mutes",
+      "operatorReads": "The push server's operator can read the accounts you mute privately: they are encrypted to the server so it can filter your notifications.",
+      "onlyPubkeys": "Only muted accounts are sent; muted words and threads stay on your device.",
+      "signer": "Turning this on, and later changes of your mute list, may ask your signer to decrypt your mute list, encrypt it for the server and sign the request.",
+      "agree": "I understand, turn on",
+      "cancel": "Cancel",
+      "held": "The gateway has your private mutes.",
+      "none": "The gateway holds no private mutes (your mute list has no private accounts).",
+      "stale": "Your current private mutes are not at the gateway yet: accounts you muted privately can still notify you. Use \"Sync now\".",
+      "pending": "Your mute list changed. Use \"Sync now\" to send your private mutes (your signer may ask to decrypt it).",
+      "clearing": "Turning off private mutes has not reached the gateway yet: it may still apply your old private mutes.",
+      "retryOff": "Try turning off again",
+      "last": "Private mutes, last update: {date} ({outcome})",
+      "sent": "sent",
+      "unchanged": "already up to date",
+      "decryptFailed": "Your mute list could not be decrypted, so no private mutes were sent.",
+      "notOptedIn": "Private mutes are not turned on.",
+      "tooLarge": "Your private mute list is too large for the gateway."
     }
   }
 }

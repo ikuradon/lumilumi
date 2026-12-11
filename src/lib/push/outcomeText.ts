@@ -33,7 +33,9 @@ export const outcomeText = (o: FailOutcome): OutcomeText => {
         key:
           o.detail === "readOnlySigner"
             ? "push.error.readOnlySigner"
-            : "push.error.signer",
+            : o.detail === "noNip44"
+              ? "push.error.noNip44"
+              : "push.error.signer",
       };
     case "needsRepair":
       return { key: "push.attention" };
@@ -64,6 +66,12 @@ export const outcomeText = (o: FailOutcome): OutcomeText => {
       }
       if (o.detail === "notOffered") {
         return { key: "push.error.notOffered" };
+      }
+      if (o.detail === "notOptedIn") {
+        return { key: "push.privateMutes.notOptedIn" };
+      }
+      if (o.detail === "tooLarge") {
+        return { key: "push.privateMutes.tooLarge" };
       }
       if (o.detail === "notAGateway") {
         return { key: "push.error.notAGateway" };
