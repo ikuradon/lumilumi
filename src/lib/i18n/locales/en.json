@@ -635,7 +635,6 @@
       "label": "Who can notify me",
       "all": "Anyone (except public mutes)",
       "follows": "People I follow",
-      "none": "Nobody",
       "followsNote": "\"People I follow\" uses your follow list (kind 3): lumilumi sends it to the gateway only while a category uses it."
     },
     "lists": {

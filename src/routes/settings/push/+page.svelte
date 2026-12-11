@@ -84,9 +84,13 @@
       s.desired?.dm === false &&
       !busy,
   );
-  /** Sender filter values the gateway offers (and lumilumi words). */
+  /** Sender filter values the gateway offers. */
   let offered = $derived(offeredFrom(gateway));
   let showFrom = $derived(fromChoice(offered));
+  /** Some category is on, so it shows the sender filter. */
+  let fromShown = $derived(
+    gateway?.categories.some((c) => chosen.includes(c)) ?? false,
+  );
   /** Lists are fed automatically (device setting). */
   let autoSync = $state(true);
   let syncing = $state(false);
@@ -519,13 +523,12 @@
                   />
                   {$_(`push.categories.${category}`)}
                 </label>
-                {#if showFrom}
-                  <!-- 通知する相手（ゲートウェイが対応している値のみ） -->
+                {#if showFrom && chosen.includes(category)}
+                  <!-- 通知する相手（オンのカテゴリだけ。ゲートウェイが対応している値のみ） -->
                   <select
                     class="h-8 rounded-md px-1 border border-magnum-500 bg-transparent disabled:opacity-50"
                     aria-label={`${$_(`push.categories.${category}`)}: ${$_("push.from.label")}`}
                     value={fromOf(category, s.desired, s.applied)}
-                    disabled={!chosen.includes(category)}
                     onchange={(e) => onFromChange(category, e)}
                   >
                     {#each offered as value (value)}
@@ -535,7 +538,7 @@
                 {/if}
               </div>
             {/each}
-            {#if showFrom && offered.includes("follows")}
+            {#if showFrom && offered.includes("follows") && fromShown}
               <p class="text-neutral-500 text-xs">{$_("push.from.followsNote")}</p>
             {/if}
           </fieldset>
