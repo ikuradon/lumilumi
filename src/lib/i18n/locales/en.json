@@ -663,7 +663,10 @@
       "noLists": "No lists were found on your relays.",
       "upToDate": "Nothing to send: the gateway already has the latest of the lists it uses.",
       "nothingNew": "Nothing new was found to send.",
-      "auto": "Send my follow and mute lists to the gateway automatically when lumilumi loads or changes them (this device)"
+      "auto": "Send my follow and mute lists to the gateway automatically when lumilumi loads or changes them (this device)",
+      "privateMutesNotCurrent": "Public mutes apply to notifications. Your private mutes apply only once the gateway has your current list (see below).",
+      "privateMutesClearing": "Public mutes apply to notifications. The gateway may still apply your old private mutes until turning them off reaches it (see below).",
+      "publicMutesUnknown": "Public mutes apply to notifications. Whether this gateway can apply private mutes (lumilumi's mutes are private) is known once it loads."
     },
     "privateMutes": {
       "label": "Apply my private mutes to notifications",
@@ -674,7 +677,7 @@
       "agree": "I understand, turn on",
       "cancel": "Cancel",
       "held": "The gateway has your private mutes.",
-      "none": "The gateway holds no private mutes (your mute list has no private accounts).",
+      "none": "The gateway holds no private mutes.",
       "stale": "Your current private mutes are not at the gateway yet: accounts you muted privately can still notify you. Use \"Sync now\".",
       "pending": "Your mute list changed. Use \"Sync now\" to send your private mutes (your signer may ask to decrypt it).",
       "clearing": "Turning off private mutes has not reached the gateway yet: it may still apply your old private mutes.",
@@ -684,7 +687,9 @@
       "unchanged": "already up to date",
       "decryptFailed": "Your mute list could not be decrypted, so no private mutes were sent.",
       "notOptedIn": "Private mutes are not turned on.",
-      "tooLarge": "Your private mute list is too large for the gateway."
+      "tooLarge": "Your private mute list is too large for the gateway.",
+      "heldOld": "The gateway has an earlier list of your private mutes: the current one was not sent.",
+      "noList": "No mute list was found on your relays or in lumilumi: private mutes are on and will be sent once you mute someone."
     }
   }
 }

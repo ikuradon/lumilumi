@@ -1,8 +1,8 @@
 /**
- * The private tags lumilumi itself just decrypted or encrypted, by ciphertext, in memory for
- * this page only (a few entries). lumilumi decrypts every mute list it stores (`toMuteList`)
- * and encrypts every one it publishes, so the push private mute feed (`./privateMutes`)
- * finds the tags here and does not ask the signer to decrypt the same content again.
+ * The private tags of the mute lists (kind 10000) lumilumi itself just decrypted, by
+ * ciphertext, in memory for this page only (a few entries, copies). lumilumi decrypts every
+ * mute list it stores (`toMuteList`, also right after its own mute edits), so the push private
+ * mute feed (`./privateMutes`) finds the tags here and does not ask the signer again.
  *
  * Imported by `#lib/func/settings.ts` (main bundle): no SDK import here.
  */
@@ -19,7 +19,8 @@ export const rememberPrivateTags = (content: string, tags: unknown): void => {
     return;
   }
   known.delete(content);
-  known.set(content, tags as string[][]);
+  // A copy: lumilumi's mute edits push to the array they got before publishing.
+  known.set(content, (tags as string[][]).map((t) => [...t]));
   while (known.size > MAX) {
     known.delete(known.keys().next().value as string);
   }
@@ -27,7 +28,7 @@ export const rememberPrivateTags = (content: string, tags: unknown): void => {
 
 /** The tags remembered for `content`, if any. */
 export const knownPrivateTags = (content: string): string[][] | undefined =>
-  known.get(content);
+  known.get(content)?.map((t) => [...t]);
 
 /** Tests only. */
 export const forgetPrivateTags = (): void => known.clear();

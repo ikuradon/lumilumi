@@ -105,8 +105,11 @@
     return $_(t.key, t.params);
   };
 
-  /** The private mute feed (pending list, last attempt). */
-  let privateView: PrivateMuteView | undefined = $state.raw();
+  /** The private mute feed (pending list, last attempt) of the account shown. */
+  let feedView: PrivateMuteView | undefined = $state.raw();
+  let privateView = $derived(
+    feedView && feedView.account === s?.account ? feedView : undefined,
+  );
   /** The private mute statements are shown (before opting in). */
   let privateConsentOpen = $state(false);
   let pm = $derived(s?.privateMutes ?? null);
@@ -119,11 +122,22 @@
   );
   /** Which note says what applies to notifications. */
   let mutesNote = $derived(
-    pm?.on
-      ? "push.lists.privateMutesOn"
-      : gateway?.privateMutes
-        ? "push.lists.privateMutesOff"
-        : "push.lists.publicMutesOnly",
+    pm?.clearing
+      ? "push.lists.privateMutesClearing"
+      : pm?.on
+        ? gateway?.privateMutes && !pm.stale && !privateView?.pending
+          ? "push.lists.privateMutesOn"
+          : "push.lists.privateMutesNotCurrent"
+        : !gateway
+          ? "push.lists.publicMutesUnknown"
+          : gateway.privateMutes
+            ? "push.lists.privateMutesOff"
+            : "push.lists.publicMutesOnly",
+  );
+  /** The last private mute send failed. */
+  let privateFailed = $derived(
+    privateView?.last?.result === "failed" ||
+      privateView?.last?.result === "decryptFailed",
   );
   /** The result of the last private mute send in words. */
   const privateLast = (v: PrivateMuteView) => {
@@ -165,7 +179,7 @@
         return;
       }
       push = p;
-      const offPrivate = watchPrivateMutes((v) => (privateView = v));
+      const offPrivate = watchPrivateMutes((v) => (feedView = v));
       let shownOrigin: string | undefined;
       off = p.subscribe((next) => {
         // The gateway loaded (also by the upkeep or a refresh): an error about it is stale.
@@ -321,7 +335,10 @@
         error = { key: "push.privateMutes.decryptFailed" };
         return { ok: true as const, value: undefined };
       }
-      return out ?? { ok: true as const, value: undefined };
+      if (out?.ok && "noList" in out && out.noList) {
+        info = $_("push.privateMutes.noList");
+      }
+      return out?.ok === false ? out : { ok: true as const, value: undefined };
     });
   };
 
@@ -696,11 +713,17 @@
                 <p class="text-red-500 text-sm">{$_("push.privateMutes.stale")}</p>
               {:else if pm.on}
                 <p class="text-neutral-500 text-xs">
-                  {$_(pm.held ? "push.privateMutes.held" : "push.privateMutes.none")}
+                  {$_(
+                    !pm.held
+                      ? "push.privateMutes.none"
+                      : privateFailed
+                        ? "push.privateMutes.heldOld"
+                        : "push.privateMutes.held",
+                  )}
                 </p>
               {/if}
               {#if pm.on && privateView?.last}
-                <p class="text-neutral-500 text-xs">
+                <p class={privateFailed ? "text-red-500 text-sm" : "text-neutral-500 text-xs"}>
                   {$_("push.privateMutes.last", {
                     date: listDate(privateView.last.at),
                     outcome: privateLast(privateView),

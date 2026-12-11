@@ -3,12 +3,14 @@
  * which is how lumilumi writes mutes) to the push manager (`setPrivateMutes`), after the user
  * opted in: the SDK encrypts them to the gateway, whose operator can then read them.
  *
- * Signer prompts are kept to what is needed: lumilumi decrypts every mute list it stores and
- * encrypts every one it publishes (`./privateMuteCache` keeps those tags), and the content
- * last sent is recorded per account and gateway (a digest, in localStorage), so a reload or a
- * change of the public tags only does not decrypt again. A content lumilumi has not decrypted
- * in this page is decrypted automatically only with a signer that signs without UI;
- * otherwise it waits for "Sync now" (`pending`).
+ * Signer prompts are kept to what is needed: lumilumi decrypts every mute list it stores
+ * (`./privateMuteCache` keeps those tags), and per account and gateway the newest list sent
+ * and the digest of its content are recorded (localStorage, shared by the tabs), so a reload,
+ * an older list (another tab's, or lumilumi's stored one after "Sync now" sent a newer one)
+ * or a change of the public tags only does not decrypt or send again. A content lumilumi has
+ * not decrypted in this page is decrypted automatically only with a signer that signs without
+ * UI; otherwise it waits for "Sync now" (`pending`). A failed automatic send is not retried
+ * for the same list ("Sync now", a new list or a reload do).
  *
  * No Svelte or app store here (tested alone); `./listSync` connects it to lumilumi's stores.
  */
@@ -27,18 +29,20 @@ export interface Decrypter {
   nip04?: { decrypt(pubkey: string, content: string): Promise<string> };
 }
 
-/** localStorage key of the content last sent (digest per account and gateway). */
+/** localStorage key: per `account gateway`, the newest list sent and its content's digest. */
 export const SENT_KEY = "lumiPushPrivateMutes";
 
-type StorageLike = Pick<Storage, "getItem" | "setItem" | "removeItem">;
+/** A decrypt prompt nobody answers gives up after this long (nothing is sent then). */
+export const DECRYPT_TIMEOUT_MS = 60_000;
+
+type StorageLike = Pick<Storage, "getItem" | "setItem">;
 
 interface SentRecord {
-  account: string;
-  gateway: string;
-  digest: string;
-  /** The list sent (`created_at`, `id`); an older one is never sent after it. */
-  createdAt?: number;
-  id?: string;
+  /** The newest list a tab of this device started to send (`created_at`, `id`). */
+  createdAt: number;
+  id: string;
+  /** Its content's digest, once the gateway took it. */
+  digest?: string;
 }
 
 /**
@@ -51,6 +55,7 @@ export const privateTags = async (
   signer: Decrypter | undefined,
   list: Nostr.Event,
   prompt = true,
+  timeoutMs = DECRYPT_TIMEOUT_MS,
 ): Promise<string[][] | undefined> => {
   if (!list.content) {
     return [];
@@ -59,11 +64,18 @@ export const privateTags = async (
   if (known || !prompt || !signer) {
     return known;
   }
+  let timer: ReturnType<typeof setTimeout> | undefined;
   try {
     // Called as methods: a class-based signer needs its `this`.
-    const text = list.content.includes("?iv=")
-      ? await signer.nip04?.decrypt(list.pubkey, list.content)
-      : await signer.nip44?.decrypt(list.pubkey, list.content);
+    const decrypt = list.content.includes("?iv=")
+      ? signer.nip04?.decrypt(list.pubkey, list.content)
+      : signer.nip44?.decrypt(list.pubkey, list.content);
+    const text = await Promise.race([
+      decrypt,
+      new Promise<undefined>((resolve) => {
+        timer = setTimeout(() => resolve(undefined), timeoutMs);
+      }),
+    ]);
     const tags: unknown = text === undefined ? undefined : JSON.parse(text);
     if (!Array.isArray(tags)) {
       return undefined;
@@ -72,6 +84,8 @@ export const privateTags = async (
     return knownPrivateTags(list.content);
   } catch {
     return undefined;
+  } finally {
+    clearTimeout(timer);
   }
 };
 
@@ -94,8 +108,10 @@ const isMuteList = (e: unknown): e is Nostr.Event =>
   typeof (e as Nostr.Event).content === "string" &&
   typeof (e as Nostr.Event).created_at === "number";
 
+type Ref = { created_at: number; id: string };
+
 /** `a` replaces `b`: newer, or as old with the lower id. */
-const replaces = (a: Nostr.Event, b: Nostr.Event): boolean =>
+const replaces = (a: Ref, b: Ref): boolean =>
   a.created_at > b.created_at || (a.created_at === b.created_at && a.id < b.id);
 
 /** The last attempt to send the private mutes (this page). */
@@ -106,10 +122,18 @@ export type PrivateMuteResult =
   | { at: number; result: "failed"; outcome: FailOutcome };
 
 export interface PrivateMuteView {
+  /** The account this view is about. */
+  account: string | undefined;
   /** A newer private list needs the signer to decrypt it: "Sync now" sends it. */
   pending: boolean;
   last: PrivateMuteResult | null;
 }
+
+/** What the opt-in did. */
+export type OptInResult =
+  | { ok: true; noList: boolean }
+  | { ok: false; decryptFailed: true }
+  | FailOutcome;
 
 export interface PrivateMuteFeederOptions {
   /** The account lists are fed for (lumilumi's login); others are ignored. */
@@ -120,48 +144,74 @@ export interface PrivateMuteFeederOptions {
   signer: () => Decrypter | undefined;
   storage: () => StorageLike | undefined;
   now?: () => number;
+  decryptTimeoutMs?: number;
 }
 
 type Push = Pick<NostrPush, "setPrivateMutes" | "getSnapshot">;
+
+const changed = (): FailOutcome => ({
+  ok: false,
+  reason: "accountMismatch",
+  action: "none",
+});
 
 export class PrivateMuteFeeder {
   readonly #push: Push;
   readonly #opts: PrivateMuteFeederOptions;
   /** The newest kind 10000 seen per account. */
   readonly #newest = new Map<string, Nostr.Event>();
-  #view: PrivateMuteView = { pending: false, last: null };
+  readonly #views = new Map<string, PrivateMuteView>();
   readonly #listeners = new Set<(v: PrivateMuteView) => void>();
+  /** Lists whose send failed in this page: not retried automatically. */
+  readonly #failed = new Set<string>();
   /** One send at a time (a decrypt prompt must not be asked twice for the same list). */
   #queue: Promise<unknown> = Promise.resolve();
+  /** Bumped by an opt-out: a send that started before it is dropped. */
+  #gen = 0;
 
   constructor(push: Push, opts: PrivateMuteFeederOptions) {
     this.#push = push;
     this.#opts = opts;
   }
 
+  /** The view of the current account. */
   get view(): PrivateMuteView {
-    return this.#view;
+    const account = this.#opts.account() ?? undefined;
+    return (
+      (account && this.#views.get(account)) || {
+        account,
+        pending: false,
+        last: null,
+      }
+    );
   }
 
   /** Called at once and on every change; returns the unsubscribe. */
   subscribe(listener: (v: PrivateMuteView) => void): () => void {
     this.#listeners.add(listener);
-    listener(this.#view);
+    listener(this.view);
     return () => this.#listeners.delete(listener);
   }
 
   /**
-   * A mute list as lumilumi loaded or published it, or the manager's state changed (no
-   * event: the newest seen). Sent when auto sync is on, the account opted in and the gateway
-   * lacks its private tags; decrypted here only with a silent signer.
+   * A mute list as lumilumi loaded or published it, or the manager's state changed: the
+   * newest list seen is sent when auto sync is on, the account opted in and the gateway lacks
+   * it; decrypted here only with a silent signer.
    */
   offer(event?: unknown): Promise<void> {
-    const e = event === undefined ? this.#current() : this.#track(event);
-    if (!e || !this.#opts.auto()) {
+    this.#track(event);
+    const account = this.#opts.account();
+    const e = account ? this.#newest.get(account) : undefined;
+    if (!account || !e || !this.#opts.auto() || this.#failed.has(e.id)) {
       return Promise.resolve();
     }
     return this.#enqueue(async () => {
-      await this.#apply(e, this.#push.getSnapshot().signer === "silent");
+      await this.#apply(
+        account,
+        e,
+        this.#push.getSnapshot().signer === "silent",
+        true,
+      );
     });
   }
 
@@ -173,46 +223,72 @@ export class PrivateMuteFeeder {
     for (const e of events) {
       this.#track(e);
     }
-    const e = this.#current();
-    if (!e || !this.#push.getSnapshot().privateMutes?.on) {
+    const account = this.#opts.account();
+    const e = account ? this.#newest.get(account) : undefined;
+    if (!account || !e || !this.#push.getSnapshot().privateMutes?.on) {
       return Promise.resolve(undefined);
     }
-    return this.#enqueue(() => this.#apply(e, true));
+    return this.#enqueue(() => this.#apply(account, e, true, false));
   }
 
   /**
-   * The settings toggle, after the user agreed to the statements: opts in with the private
-   * tags of the newest mute list (none: an empty list). A list that cannot be decrypted opts
-   * nothing in (`decryptFailed`).
+   * The settings toggle, after the user agreed to the statements: opts the account that is
+   * logged in now in, with the private tags of the newest of `lists` and those seen before
+   * (none: an empty list, `noList`). A list that cannot be decrypted opts nothing in.
+   * `expected`: the account the user agreed for (when the call comes after an await).
    */
-  optIn(
-    list?: unknown,
-  ): Promise<Outcome<PushSettings | null> | { decryptFailed: true }> {
-    if (list !== undefined) {
-      this.#track(list);
+  optIn(lists: unknown[] = [], expected?: string): Promise<OptInResult> {
+    const account = this.#opts.account();
+    if (!account || (expected !== undefined && expected !== account)) {
+      return Promise.resolve(changed());
     }
-    return this.#enqueue(async () => {
-      const e = this.#current();
-      const tags = e ? await privateTags(this.#opts.signer(), e) : [];
+    for (const l of lists) {
+      this.#track(l);
+    }
+    return this.#enqueue(async (): Promise<OptInResult> => {
+      const gen = this.#gen;
+      const e = this.#newest.get(account);
+      const tags = e
+        ? await privateTags(
+            this.#opts.signer(),
+            e,
+            true,
+            this.#opts.decryptTimeoutMs,
+          )
+        : [];
       if (tags === undefined) {
-        this.#set({ last: { at: this.#now(), result: "decryptFailed" } });
-        return { decryptFailed: true as const };
+        this.#set(account, {
+          last: { at: this.#now(), result: "decryptFailed" },
+        });
+        return { ok: false, decryptFailed: true };
+      }
+      const where = this.#where(account);
+      // The account (or an opt-out) changed meanwhile: its consent is not this account's.
+      if (gen !== this.#gen || !where) {
+        return changed();
+      }
+      if (e) {
+        this.#write(where, { createdAt: e.created_at, id: e.id });
       }
       const out = await this.#push.setPrivateMutes(tags, {
         operatorReads: true,
       });
-      await this.#done(e, out);
-      return out;
+      await this.#done(account, e, out);
+      return out.ok ? { ok: true, noList: !e } : out;
     });
   }
 
-  /** Opts out: the gateway clears the list (`clearing` until that succeeded). */
+  /**
+   * Opts out: the gateway clears the list (`clearing` until that succeeded). Not queued
+   * behind a decrypt prompt; a send that started before is dropped.
+   */
   optOut(): Promise<Outcome<PushSettings | null>> {
-    return this.#enqueue(async () => {
-      this.#forget();
-      this.#set({ pending: false });
-      return this.#push.setPrivateMutes(null);
-    });
+    this.#gen++;
+    const account = this.#opts.account();
+    if (account) {
+      this.#set(account, { pending: false });
+    }
+    return this.#push.setPrivateMutes(null);
   }
 
   #now(): number {
@@ -225,134 +301,185 @@ export class PrivateMuteFeeder {
     return run;
   }
 
-  #set(patch: Partial<PrivateMuteView>): void {
-    this.#view = { ...this.#view, ...patch };
+  #set(account: string, patch: Partial<PrivateMuteView>): void {
+    const cur = this.#views.get(account) ?? {
+      account,
+      pending: false,
+      last: null,
+    };
+    this.#views.set(account, { ...cur, ...patch });
+    const view = this.view;
     for (const l of this.#listeners) {
-      l(this.#view);
+      l(view);
     }
   }
 
-  /** Keeps `event` when it is the account's newest mute list; returns it then. */
-  #track(event: unknown): Nostr.Event | undefined {
+  /** Keeps `event` when it is the account's newest mute list. */
+  #track(event: unknown): void {
     const account = this.#opts.account();
     if (!account || !isMuteList(event) || event.pubkey !== account) {
-      return undefined;
+      return;
     }
     const cur = this.#newest.get(account);
-    if (cur && !replaces(event, cur)) {
-      return cur.id === event.id ? cur : undefined;
+    if (!cur || replaces(event, cur)) {
+      this.#newest.set(account, event);
     }
-    this.#newest.set(account, event);
-    return event;
   }
 
-  #current(): Nostr.Event | undefined {
-    const account = this.#opts.account();
-    return account ? this.#newest.get(account) : undefined;
-  }
-
-  /** Where the content last sent is recorded (`undefined`: no account or gateway). */
-  #where(): { account: string; gateway: string } | undefined {
+  /**
+   * The record's key while `account` is lumilumi's and the manager's account and the device
+   * has a gateway (`undefined` otherwise: nothing may be sent).
+   */
+  #where(account: string): string | undefined {
     const s = this.#push.getSnapshot();
-    const account = this.#opts.account();
     const gateway = s.gateway?.origin ?? s.deviceGateway;
-    return account && gateway && s.account === account
-      ? { account, gateway }
+    return gateway && this.#opts.account() === account && s.account === account
+      ? `${account} ${gateway}`
       : undefined;
   }
 
-  #read(): SentRecord | undefined {
+  #records(): Record<string, SentRecord> {
     try {
-      const r = JSON.parse(
+      const r: unknown = JSON.parse(
         this.#opts.storage()?.getItem(SENT_KEY) ?? "null",
-      ) as SentRecord | null;
-      return r && typeof r.digest === "string" ? r : undefined;
+      );
+      return r && typeof r === "object" && !Array.isArray(r)
+        ? (r as Record<string, SentRecord>)
+        : {};
     } catch {
-      return undefined;
+      return {};
     }
   }
 
-  #forget(): void {
+  #read(where: string): SentRecord | undefined {
+    const r = this.#records()[where];
+    return r && typeof r.id === "string" && typeof r.createdAt === "number"
+      ? r
+      : undefined;
+  }
+
+  #write(where: string, rec: SentRecord): void {
     try {
-      this.#opts.storage()?.removeItem(SENT_KEY);
+      this.#opts
+        .storage()
+        ?.setItem(SENT_KEY, JSON.stringify({ ...this.#records(), [where]: rec }));
     } catch {
       // Not stored: the next change decrypts once more.
     }
   }
 
-  async #apply(e: Nostr.Event, prompt: boolean): Promise<PrivateMuteResult> {
+  /** A newer list than `e` was sent (or is being sent) from this device. */
+  #older(where: string, e: Nostr.Event): boolean {
+    const rec = this.#read(where);
+    return (
+      !!rec &&
+      rec.id !== e.id &&
+      replaces({ created_at: rec.createdAt, id: rec.id }, e)
+    );
+  }
+
+  async #apply(
+    account: string,
+    e: Nostr.Event,
+    prompt: boolean,
+    auto: boolean,
+  ): Promise<PrivateMuteResult> {
+    const unchanged = { at: this.#now(), result: "unchanged" as const };
+    const gen = this.#gen;
     const st = this.#push.getSnapshot().privateMutes;
-    const where = this.#where();
-    if (!st?.on || !where || e !== this.#current()) {
-      return { at: this.#now(), result: "unchanged" };
+    const where = this.#where(account);
+    if (
+      !st?.on ||
+      !where ||
+      e !== this.#newest.get(account) ||
+      // Failed while this one waited (e.g. queued by the `stale` the failed send set).
+      (auto && this.#failed.has(e.id))
+    ) {
+      return unchanged;
+    }
+    // An older list than one sent from this device (another tab's, or lumilumi's stored one
+    // after "Sync now" sent a newer one): never sent over it, also while `stale`.
+    if (this.#older(where, e)) {
+      this.#set(account, { pending: false });
+      return unchanged;
     }
     const digest = await digestOf(e.content);
-    const sent = this.#read();
-    const here =
-      sent?.account === where.account && sent.gateway === where.gateway;
-    // An older list than the one sent (e.g. lumilumi's stored list after "Sync now" sent a
-    // newer one from the relays): never sent over it.
-    if (
-      here &&
-      sent.id !== undefined &&
-      sent.createdAt !== undefined &&
-      sent.id !== e.id &&
-      (sent.createdAt > e.created_at ||
-        (sent.createdAt === e.created_at && sent.id < e.id))
-    ) {
-      this.#set({ pending: false });
-      return { at: this.#now(), result: "unchanged" };
+    const rec = this.#read(where);
+    if (!st.stale && rec?.digest === digest) {
+      if (rec.id !== e.id) {
+        this.#write(where, { createdAt: e.created_at, id: e.id, digest });
+      }
+      this.#set(account, { pending: false });
+      return unchanged;
     }
-    if (!st.stale && here && sent.digest === digest) {
-      this.#set({ pending: false });
-      return { at: this.#now(), result: "unchanged" };
-    }
-    const tags = await privateTags(this.#opts.signer(), e, prompt);
+    const tags = await privateTags(
+      this.#opts.signer(),
+      e,
+      prompt,
+      this.#opts.decryptTimeoutMs,
+    );
     if (tags === undefined) {
       if (!prompt && e.content) {
         // Needs the signer: not without the user ("Sync now").
-        this.#set({ pending: true });
-        return { at: this.#now(), result: "unchanged" };
+        this.#set(account, { pending: true });
+        return unchanged;
+      }
+      if (auto) {
+        this.#failed.add(e.id);
       }
       const last = { at: this.#now(), result: "decryptFailed" as const };
-      this.#set({ last });
+      this.#set(account, { last });
       return last;
     }
+    // Checked again right before the send (no await in between): still this account, not
+    // opted out, still the newest list, and no tab started a newer one meanwhile.
+    if (
+      gen !== this.#gen ||
+      this.#where(account) !== where ||
+      e !== this.#newest.get(account) ||
+      this.#older(where, e)
+    ) {
+      return unchanged;
+    }
+    this.#write(where, { createdAt: e.created_at, id: e.id });
     const out = await this.#push.setPrivateMutes(tags);
-    return this.#done(e, out);
+    return this.#done(account, e, out);
   }
 
   /** Records a send: the content's digest when it reached the gateway (or was there). */
   async #done(
+    account: string,
     e: Nostr.Event | undefined,
     out: Outcome<PushSettings | null>,
   ): Promise<PrivateMuteResult> {
     const at = this.#now();
     if (!out.ok) {
+      // Also a failed opt-in: the next automatic offer must not ask again at once.
+      if (e) {
+        this.#failed.add(e.id);
+      }
       const last = { at, result: "failed" as const, outcome: out };
-      this.#set({ last });
+      this.#set(account, { last });
       return last;
     }
-    const where = this.#where();
-    if (where) {
-      try {
-        this.#opts.storage()?.setItem(
-          SENT_KEY,
-          JSON.stringify({
-            ...where,
-            digest: await digestOf(e?.content ?? ""),
-            ...(e ? { createdAt: e.created_at, id: e.id } : {}),
-          } satisfies SentRecord),
-        );
-      } catch {
-        // Not stored: the next load decrypts once more.
-      }
+    if (e) {
+      this.#failed.delete(e.id);
+    }
+    const where = this.#where(account);
+    const rec = where ? this.#read(where) : undefined;
+    // Only while no tab started a newer list meanwhile.
+    if (where && (!e || !rec || rec.id === e.id)) {
+      this.#write(where, {
+        createdAt: e?.created_at ?? 0,
+        id: e?.id ?? "",
+        digest: await digestOf(e?.content ?? ""),
+      });
     }
     const last = {
       at,
       result: out.value === null ? ("unchanged" as const) : ("sent" as const),
     };
-    this.#set({ pending: false, last });
+    this.#set(account, { pending: false, last });
     return last;
   }
 }

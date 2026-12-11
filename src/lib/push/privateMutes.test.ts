@@ -196,7 +196,7 @@ describe("PrivateMuteFeeder on the fake gateway", () => {
   it("opt-in sends the private p tags only; NIP-04 content too", async () => {
     const { t, feeder, u, held } = await setup();
     const list = u.muteList(100, [["p", B], ["word", "x"], ["t", "y"]], [["p", D]]);
-    expect(await feeder.optIn(list)).toMatchObject({ ok: true });
+    expect(await feeder.optIn([list])).toMatchObject({ ok: true });
     expect(held()).toEqual([B]);
     expect(t.push.state.privateMutes).toMatchObject({ on: true, held: true, stale: false });
     expect(feeder.view.last).toEqual({ at: 1_000, result: "sent" });
@@ -208,7 +208,7 @@ describe("PrivateMuteFeeder on the fake gateway", () => {
 
   it("a changed content is sent again; the same content is not decrypted or sent again", async () => {
     const { t, feeder, u, held, patches } = await setup();
-    await feeder.optIn(u.muteList(100, [["p", B]]));
+    await feeder.optIn([u.muteList(100, [["p", B]])]);
     expect(u.decrypts.n).toBe(1);
     // lumilumi muted C: it decrypted (or encrypted) the new content itself.
     const next = u.muteList(200, [["p", B], ["p", C]]);
@@ -230,7 +230,7 @@ describe("PrivateMuteFeeder on the fake gateway", () => {
   it("after a reload the sent content is not decrypted again", async () => {
     const { t, feeder, make, u, held, patches } = await setup();
     const list = u.muteList(100, [["p", B]]);
-    await feeder.optIn(list);
+    await feeder.optIn([list]);
     forgetPrivateTags();
     const count = patches().length;
     const decrypts = u.decrypts.n;
@@ -244,7 +244,7 @@ describe("PrivateMuteFeeder on the fake gateway", () => {
   it("after a reload an older list than the one sent is not decrypted or sent", async () => {
     const { t, feeder, make, u, held, patches } = await setup();
     const stored = u.muteList(100, [["p", B]]);
-    await feeder.optIn(stored);
+    await feeder.optIn([stored]);
     // "Sync now" sent a newer list from the relays; lumilumi's store still has the old one.
     const newer = u.muteList(200, [["p", C]]);
     expect(await feeder.sync([newer])).toMatchObject({ result: "sent" });
@@ -262,7 +262,8 @@ describe("PrivateMuteFeeder on the fake gateway", () => {
 
   it("a list that cannot be decrypted sends nothing and keeps what the gateway has", async () => {
     const bad = await setup({ failDecrypt: true });
-    expect(await bad.feeder.optIn(bad.u.muteList(100, [["p", B]]))).toEqual({
+    expect(await bad.feeder.optIn([bad.u.muteList(100, [["p", B]])])).toEqual({
+      ok: false,
       decryptFailed: true,
     });
     expect(bad.t.push.state.privateMutes?.on).toBe(false);
@@ -272,7 +273,7 @@ describe("PrivateMuteFeeder on the fake gateway", () => {
 
     // Opted in, then a new list fails to decrypt: the old list stays at the gateway.
     const { t, feeder, u, held } = await setup();
-    await feeder.optIn(u.muteList(100, [["p", B]]));
+    await feeder.optIn([u.muteList(100, [["p", B]])]);
     u.decrypter.nip44!.decrypt = async () => {
       throw new Error("declined");
     };
@@ -284,7 +285,7 @@ describe("PrivateMuteFeeder on the fake gateway", () => {
 
   it("a signer with UI is not asked automatically: pending until Sync now", async () => {
     const { t, feeder, u, held } = await setup({ presence: "interactive" });
-    await feeder.optIn(u.muteList(100, [["p", B]]));
+    await feeder.optIn([u.muteList(100, [["p", B]])]);
     const decrypts = u.decrypts.n;
     const changed = u.muteList(200, [["p", C]]);
     await feeder.offer(changed);
@@ -299,7 +300,7 @@ describe("PrivateMuteFeeder on the fake gateway", () => {
 
   it("auto sync off: only Sync now sends", async () => {
     const { t, feeder, u, held, setAuto } = await setup();
-    await feeder.optIn(u.muteList(100, [["p", B]]));
+    await feeder.optIn([u.muteList(100, [["p", B]])]);
     setAuto(false);
     const changed = u.muteList(200, [["p", C]]);
     await feeder.offer(changed);
@@ -309,14 +310,13 @@ describe("PrivateMuteFeeder on the fake gateway", () => {
     t.push.dispose();
   });
 
-  it("opt-out clears the list at the gateway and forgets the sent content", async () => {
+  it("opt-out clears the list at the gateway", async () => {
     const { t, feeder, u, held, storage } = await setup();
-    await feeder.optIn(u.muteList(100, [["p", B]]));
+    await feeder.optIn([u.muteList(100, [["p", B]])]);
     expect(storage.map.has(SENT_KEY)).toBe(true);
     expect((await feeder.optOut()).ok).toBe(true);
     expect(held()).toBeNull();
     expect(t.push.state.privateMutes).toMatchObject({ on: false, clearing: false });
-    expect(storage.map.has(SENT_KEY)).toBe(false);
     // Off again: changes are not sent.
     await feeder.offer(u.muteList(200, [["p", C]]));
     expect(held()).toBeNull();
@@ -325,16 +325,24 @@ describe("PrivateMuteFeeder on the fake gateway", () => {
 
   it("an empty private part clears the gateway's list but stays opted in", async () => {
     const { t, feeder, u, held } = await setup();
-    await feeder.optIn(u.muteList(100, [["p", B]]));
+    await feeder.optIn([u.muteList(100, [["p", B]])]);
     await feeder.offer(u.muteList(200, [], [["p", B]]));
     expect(held()).toBeNull();
     expect(t.push.state.privateMutes?.on).toBe(true);
     t.push.dispose();
   });
 
+  it("opt-in without any mute list: an empty list, said as such", async () => {
+    const { t, feeder, held } = await setup();
+    expect(await feeder.optIn([])).toEqual({ ok: true, noList: true });
+    expect(t.push.state.privateMutes?.on).toBe(true);
+    expect(held()).toBeNull();
+    t.push.dispose();
+  });
+
   it("another account's list is ignored", async () => {
     const { t, feeder, u, held } = await setup();
-    await feeder.optIn(u.muteList(100, [["p", B]]));
+    await feeder.optIn([u.muteList(100, [["p", B]])]);
     const other = user();
     await feeder.offer(other.muteList(200, [["p", C]]));
     expect(held()).toEqual([B]);

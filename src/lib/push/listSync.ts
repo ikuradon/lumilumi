@@ -21,6 +21,7 @@ import {
 } from "./lists";
 import {
   type Decrypter,
+  type OptInResult,
   PrivateMuteFeeder,
   type PrivateMuteResult,
   type PrivateMuteView,
@@ -99,12 +100,12 @@ export const startListSync = (push: NostrPush): void => {
     feeder?.offer(m?.event);
     void privateFeeder?.offer(m?.event);
   });
-  // Turned on, another account (on), or private mutes opted in or stale at the gateway: its
-  // lists, as far as loaded.
+  // Turned on, another account (on), private mutes opted in or stale at the gateway, or the
+  // signer settled (silent: a private list may be decrypted now): its lists, as far as loaded.
   let seen = "";
   push.subscribe((s) => {
     const pm = s.privateMutes;
-    const now = `${s.account ?? ""} ${s.status} ${pm?.on} ${pm?.stale}`;
+    const now = `${s.account ?? ""} ${s.status} ${pm?.on} ${pm?.stale} ${s.signer}`;
     if (now !== seen) {
       seen = now;
       offerLoaded();
@@ -120,6 +121,26 @@ export const setAutoSync = (on: boolean): void => {
   writeAutoSync(storage(), on);
   if (on) {
     offerLoaded();
+  }
+};
+
+/** The account's newest lists of `kinds` on its relays, once (none without relays). */
+const readLists = async (
+  account: string,
+  kinds: readonly number[],
+): Promise<unknown[]> => {
+  try {
+    const read = await usePromiseReq(
+      {
+        filters: [{ kinds: [...kinds], authors: [account] }],
+        operator: pipe(latestEach((p: EventPacket) => p.event.kind)),
+      },
+      undefined,
+      4000,
+    );
+    return read.map((p) => p.event);
+  } catch {
+    return [];
   }
 };
 
@@ -140,20 +161,7 @@ export const syncListsNow = async (): Promise<
   if (!feeder || !privateFeeder || !account) {
     return undefined;
   }
-  let read: EventPacket[] = [];
-  try {
-    read = await usePromiseReq(
-      {
-        filters: [{ kinds: [...FED_KINDS], authors: [account] }],
-        operator: pipe(latestEach((p: EventPacket) => p.event.kind)),
-      },
-      undefined,
-      4000,
-    );
-  } catch {
-    // No relays: what lumilumi has loaded.
-  }
-  const events = [...read.map((p) => p.event), ...loaded(account)];
+  const events = [...(await readLists(account, FED_KINDS)), ...loaded(account)];
   const lists = await feeder.sync(events);
   return { lists, privateMutes: await privateFeeder.sync(events) };
 };
@@ -164,14 +172,21 @@ export const watchPrivateMutes = (
 ): (() => void) => privateFeeder?.subscribe(listener) ?? (() => {});
 
 /**
- * The opt-in toggle, after the user agreed to the statements: the private tags of the mute
- * list lumilumi has (decrypted with the signer if needed). Off clears them at the gateway.
+ * The opt-in toggle, after the user agreed to the statements: the private tags of the newest
+ * mute list on the relays or in lumilumi (decrypted with the signer if needed). Off clears
+ * them at the gateway.
  */
-export const setPrivateMutesOn = (
+export const setPrivateMutesOn = async (
   on: boolean,
-): ReturnType<PrivateMuteFeeder["optIn"]> | undefined => {
-  if (!privateFeeder) {
+): Promise<OptInResult | Awaited<ReturnType<PrivateMuteFeeder["optOut"]>> | undefined> => {
+  const feed = privateFeeder;
+  const account = loginAccount();
+  if (!feed || !account) {
     return undefined;
   }
-  return on ? privateFeeder.optIn(get(mutes)?.event) : privateFeeder.optOut();
+  if (!on) {
+    return feed.optOut();
+  }
+  const read = await readLists(account, [10000]);
+  return feed.optIn([...read, get(mutes)?.event], account);
 };

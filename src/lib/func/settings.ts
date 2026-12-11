@@ -344,8 +344,10 @@ export async function decryptContent(
           event.content,
         );
     const tags = privateTagsJson ? JSON.parse(privateTagsJson) : null;
-    // The push private mute feed reuses it instead of decrypting again.
-    rememberPrivateTags(event.content, tags);
+    // The push private mute feed reuses a mute list's tags instead of decrypting again.
+    if (event.kind === 10000) {
+      rememberPrivateTags(event.content, tags);
+    }
     return tags;
   } catch (error) {
     console.log("Failed to decrypt content:", error);
@@ -365,9 +367,6 @@ export async function encryptPrvTags(
     const privateString = await (
       window?.nostr as Nostr.Nip07.Nostr
     )?.nip44?.encrypt(pubkey, JSON.stringify(prvTags));
-    if (privateString) {
-      rememberPrivateTags(privateString, prvTags);
-    }
     return privateString;
   } catch (error) {
     console.error("Failed to decrypt content:", error);
