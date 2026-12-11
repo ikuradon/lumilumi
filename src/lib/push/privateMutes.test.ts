@@ -241,6 +241,25 @@ describe("PrivateMuteFeeder on the fake gateway", () => {
     t.push.dispose();
   });
 
+  it("after a reload an older list than the one sent is not decrypted or sent", async () => {
+    const { t, feeder, make, u, held, patches } = await setup();
+    const stored = u.muteList(100, [["p", B]]);
+    await feeder.optIn(stored);
+    // "Sync now" sent a newer list from the relays; lumilumi's store still has the old one.
+    const newer = u.muteList(200, [["p", C]]);
+    expect(await feeder.sync([newer])).toMatchObject({ result: "sent" });
+    forgetPrivateTags();
+    const count = patches().length;
+    const decrypts = u.decrypts.n;
+    const reloaded = make();
+    await reloaded.offer(stored);
+    expect(u.decrypts.n).toBe(decrypts);
+    expect(patches().length).toBe(count);
+    expect(reloaded.view.pending).toBe(false);
+    expect(held()).toEqual([C]);
+    t.push.dispose();
+  });
+
   it("a list that cannot be decrypted sends nothing and keeps what the gateway has", async () => {
     const bad = await setup({ failDecrypt: true });
     expect(await bad.feeder.optIn(bad.u.muteList(100, [["p", B]]))).toEqual({

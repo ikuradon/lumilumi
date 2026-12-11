@@ -36,6 +36,9 @@ interface SentRecord {
   account: string;
   gateway: string;
   digest: string;
+  /** The list sent (`created_at`, `id`); an older one is never sent after it. */
+  createdAt?: number;
+  id?: string;
 }
 
 /**
@@ -285,12 +288,22 @@ export class PrivateMuteFeeder {
     }
     const digest = await digestOf(e.content);
     const sent = this.#read();
+    const here =
+      sent?.account === where.account && sent.gateway === where.gateway;
+    // An older list than the one sent (e.g. lumilumi's stored list after "Sync now" sent a
+    // newer one from the relays): never sent over it.
     if (
-      !st.stale &&
-      sent?.account === where.account &&
-      sent.gateway === where.gateway &&
-      sent.digest === digest
+      here &&
+      sent.id !== undefined &&
+      sent.createdAt !== undefined &&
+      sent.id !== e.id &&
+      (sent.createdAt > e.created_at ||
+        (sent.createdAt === e.created_at && sent.id < e.id))
     ) {
+      this.#set({ pending: false });
+      return { at: this.#now(), result: "unchanged" };
+    }
+    if (!st.stale && here && sent.digest === digest) {
       this.#set({ pending: false });
       return { at: this.#now(), result: "unchanged" };
     }
@@ -328,6 +341,7 @@ export class PrivateMuteFeeder {
           JSON.stringify({
             ...where,
             digest: await digestOf(e?.content ?? ""),
+            ...(e ? { createdAt: e.created_at, id: e.id } : {}),
           } satisfies SentRecord),
         );
       } catch {
