@@ -22,9 +22,9 @@ export const offeredFrom = (
 ): FromValue[] =>
   ORDER.filter((v) => gateway?.fromValues.includes(v) ?? false);
 
-/** A choice is worth showing only when there is more than "all" to pick. */
+/** A choice is worth showing only when there is more than "all" to pick (both values). */
 export const fromChoice = (offered: FromValue[]): boolean =>
-  offered.length > 1 && offered.includes("all");
+  offered.length > 1;
 
 /** What a category shows: the user's choice, else what the gateway holds, else "all". */
 export const fromOf = (
@@ -35,25 +35,15 @@ export const fromOf = (
   (desired ? desired.from?.[category] : applied?.from?.[category]) ?? "all";
 
 /**
- * The map `setFrom` gets: the current choices with `category` set to `value`. A stored value
- * the gateway does not offer (`offered`, when given) is left out: the gateway would refuse the
- * whole map, and left out it means "all".
+ * The map `setFrom` gets: the current choices with `category` set to `value`. The menus show
+ * only while the gateway offers both values, so every stored choice is one it offers.
  */
 export const fromWith = (
   current: FromMap | undefined,
   category: PublicCategory,
   value: FromValue,
-  offered?: readonly FromValue[],
 ): FromMap => {
-  const next: FromMap = {};
-  for (const [c, v] of Object.entries(current ?? {}) as [
-    PublicCategory,
-    FromValue,
-  ][]) {
-    if (!offered || offered.includes(v)) {
-      next[c] = v;
-    }
-  }
+  const next: FromMap = { ...current };
   if (value === "all") {
     delete next[category];
   } else {

@@ -60,12 +60,6 @@ describe("sender filter choices", () => {
     expect(
       fromWith({ mention: "follows", reply: "follows" }, "mention", "all"),
     ).toEqual({ reply: "follows" });
-    // A stored value the gateway does not offer is dropped (it would refuse the whole map).
-    expect(
-      fromWith({ mention: "follows", reply: "follows" }, "repost", "all", [
-        "all",
-      ]),
-    ).toEqual({});
     const cur = { mention: "follows" as const };
     fromWith(cur, "mention", "all");
     expect(cur).toEqual({ mention: "follows" });
@@ -215,13 +209,7 @@ describe("a 'none' from the earlier lumilumi", () => {
     expect(fromOf("reply", t.push.state.desired, t.push.state.applied)).toBe(
       "all",
     );
-    const offered = offeredFrom(t.push.state.gateway);
-    const next = fromWith(
-      t.push.state.desired?.from,
-      "mention",
-      "follows",
-      offered,
-    );
+    const next = fromWith(t.push.state.desired?.from, "mention", "follows");
     expect((await t.push.setFrom(next)).ok).toBe(true);
     const prefs = t.gateway.subs.get(t.push.state.applied!.id)!.settings
       .preferences;
@@ -236,6 +224,22 @@ describe("a 'none' from the earlier lumilumi", () => {
     expect(fromOf("reply", t.push.state.desired, t.push.state.applied)).toBe(
       "all",
     );
+    expect(sent(t)).not.toContain("none");
+    t.push.dispose();
+  });
+
+  it("held by the gateway, the box checked first: the category turns on, no 'none' sent", async () => {
+    const t = await on();
+    const sub = t.gateway.subs.get(t.push.state.applied!.id)!;
+    sub.settings.preferences.from = { reply: "none" } as never;
+    expect((await t.push.refresh()).ok).toBe(true);
+    expect(t.push.state.applied?.categories).toEqual(["mention"]);
+    expect((await t.push.setCategories(["mention", "reply"])).ok).toBe(true);
+    expect(t.push.state.applied?.categories).toEqual(["mention", "reply"]);
+    expect(
+      t.gateway.subs.get(t.push.state.applied!.id)!.settings.preferences
+        .categories,
+    ).toEqual(["mention", "reply"]);
     expect(sent(t)).not.toContain("none");
     t.push.dispose();
   });

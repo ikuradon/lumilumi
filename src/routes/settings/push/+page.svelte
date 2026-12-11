@@ -280,7 +280,7 @@
     // The menu follows the state (changed once the manager stored the choice).
     select.value = fromOf(category, s?.desired, s?.applied);
     run((p) =>
-      p.setFrom(fromWith(s?.desired?.from, category, value, offered)),
+      p.setFrom(fromWith(s?.desired?.from, category, value)),
     );
   };
 
@@ -538,7 +538,7 @@
                 {/if}
               </div>
             {/each}
-            {#if showFrom && offered.includes("follows") && fromShown}
+            {#if showFrom && fromShown}
               <p class="text-neutral-500 text-xs">{$_("push.from.followsNote")}</p>
             {/if}
           </fieldset>
