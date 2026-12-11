@@ -225,6 +225,38 @@ describe("private mute feed: races and repeats", () => {
     t.push.dispose();
   });
 
+  it("a send cancelled by an account switch at the encrypt prompt is sent again back on A", async () => {
+    const { gateway, a, b, sw, t, login, switchTo, aSub } = await twoAccounts();
+    const feeder = new PrivateMuteFeeder(t.push, {
+      account: () => login.account,
+      auto: () => true,
+      signer: () => sw.current.decrypter,
+      storage: () => new Mem(),
+    });
+    await switchTo(a);
+    await feeder.optIn([a.muteList(100, [["p", B]])]);
+    // A's encrypt prompt waits; the user switches to B meanwhile.
+    let release!: () => void;
+    const gate = new Promise<void>((r) => (release = r));
+    const encrypt = a.signer.nip44.encrypt;
+    a.signer.nip44.encrypt = async (to, text) => {
+      await gate;
+      return encrypt(to, text);
+    };
+    const next = a.muteList(200, [["p", C]]);
+    const done = feeder.offer(next);
+    await sleep(20);
+    await switchTo(b);
+    release();
+    await done;
+    a.signer.nip44.encrypt = encrypt;
+    expect(gateway.privateMutes(aSub)).toEqual([B]);
+    await switchTo(a);
+    await feeder.offer(next);
+    expect(gateway.privateMutes(aSub)).toEqual([C]);
+    t.push.dispose();
+  });
+
   it("after Sync now sent a newer list, a reload does not send the older stored one", async () => {
     const { t, u, make, held } = await one();
     const older = u.muteList(100, [["p", B]]);

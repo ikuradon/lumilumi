@@ -186,6 +186,14 @@ export class PrivateMuteFeeder {
     );
   }
 
+  /** Tells the listeners the current account's view (e.g. after an account switch). */
+  notify(): void {
+    const view = this.view;
+    for (const l of this.#listeners) {
+      l(view);
+    }
+  }
+
   /** Called at once and on every change; returns the unsubscribe. */
   subscribe(listener: (v: PrivateMuteView) => void): () => void {
     this.#listeners.add(listener);
@@ -454,8 +462,9 @@ export class PrivateMuteFeeder {
   ): Promise<PrivateMuteResult> {
     const at = this.#now();
     if (!out.ok) {
-      // Also a failed opt-in: the next automatic offer must not ask again at once.
-      if (e) {
+      // Also a failed opt-in: the next automatic offer must not ask again at once (not when
+      // only the account changed meanwhile: back on it, the list is sent again).
+      if (e && out.reason !== "accountMismatch" && out.reason !== "cancelled") {
         this.#failed.add(e.id);
       }
       const last = { at, result: "failed" as const, outcome: out };
@@ -465,14 +474,15 @@ export class PrivateMuteFeeder {
     if (e) {
       this.#failed.delete(e.id);
     }
+    const digest = await digestOf(e?.content ?? "");
     const where = this.#where(account);
     const rec = where ? this.#read(where) : undefined;
-    // Only while no tab started a newer list meanwhile.
+    // Only while no tab started a newer list meanwhile (no await from the read to the write).
     if (where && (!e || !rec || rec.id === e.id)) {
       this.#write(where, {
         createdAt: e?.created_at ?? 0,
         id: e?.id ?? "",
-        digest: await digestOf(e?.content ?? ""),
+        digest,
       });
     }
     const last = {

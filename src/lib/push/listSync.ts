@@ -108,6 +108,8 @@ export const startListSync = (push: NostrPush): void => {
     const now = `${s.account ?? ""} ${s.status} ${pm?.on} ${pm?.stale} ${s.signer}`;
     if (now !== seen) {
       seen = now;
+      // Another account: its own last update line.
+      privateFeeder?.notify();
       offerLoaded();
     }
   });

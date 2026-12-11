@@ -120,12 +120,20 @@
   let showPrivate = $derived(
     !!pm && (!!gateway?.privateMutes || pm.on || pm.clearing),
   );
+  /** The last private mute send failed. */
+  let privateFailed = $derived(
+    privateView?.last?.result === "failed" ||
+      privateView?.last?.result === "decryptFailed",
+  );
   /** Which note says what applies to notifications. */
   let mutesNote = $derived(
     pm?.clearing
       ? "push.lists.privateMutesClearing"
       : pm?.on
-        ? gateway?.privateMutes && !pm.stale && !privateView?.pending
+        ? gateway?.privateMutes &&
+          !pm.stale &&
+          !privateView?.pending &&
+          !privateFailed
           ? "push.lists.privateMutesOn"
           : "push.lists.privateMutesNotCurrent"
         : !gateway
@@ -133,11 +141,6 @@
           : gateway.privateMutes
             ? "push.lists.privateMutesOff"
             : "push.lists.publicMutesOnly",
-  );
-  /** The last private mute send failed. */
-  let privateFailed = $derived(
-    privateView?.last?.result === "failed" ||
-      privateView?.last?.result === "decryptFailed",
   );
   /** The result of the last private mute send in words. */
   const privateLast = (v: PrivateMuteView) => {
