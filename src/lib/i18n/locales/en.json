@@ -632,13 +632,14 @@
     "loadSettings": "Load settings",
     "from": {
       "label": "Who can notify me",
-      "all": "Anyone (except muted)",
+      "all": "Anyone (except public mutes)",
       "follows": "People I follow",
       "none": "Nobody",
       "followsNote": "\"People I follow\" uses your follow list (kind 3): lumilumi sends it to the gateway only while a category uses it."
     },
     "lists": {
       "label": "Your lists at the gateway",
+      "publicMutesOnly": "Only public mutes apply to notifications. Mutes added in lumilumi are private (encrypted): the gateway cannot read them, so those accounts can still notify you.",
       "kind3": "Follow list (kind 3)",
       "kind10000": "Mute list (kind 10000)",
       "kind10002": "Relay list (kind 10002)",
@@ -646,7 +647,7 @@
       "notHeld": "not held",
       "kind3NotNeeded": "not sent: only needed while a category uses \"People I follow\"",
       "missing3": "Your follow list is not at the gateway yet: \"People I follow\" lets nobody notify you until it is.",
-      "missing10000": "Your mute list is not at the gateway yet: muted accounts can still notify you until it is.",
+      "missing10000": "Your public mute list is not at the gateway yet: accounts you muted publicly can still notify you until it is.",
       "missingOther": "A list the gateway needs is not there yet (kind {kind}).",
       "lastSynced": "Last synced: {date} ({outcome})",
       "lastSent": "sent: {kinds}",
@@ -658,6 +659,7 @@
       "syncing": "Syncing...",
       "noLists": "No lists were found on your relays.",
       "upToDate": "Nothing to send: the gateway already has the latest of the lists it uses.",
+      "nothingNew": "Nothing new was found to send.",
       "auto": "Send my follow and mute lists to the gateway automatically when lumilumi loads or changes them (this device)"
     }
   }

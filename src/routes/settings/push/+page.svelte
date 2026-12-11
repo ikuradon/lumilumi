@@ -3,7 +3,9 @@
   import { t as _ } from "@konemono/svelte5-i18n";
   import type {
     DmConsent,
+    FailOutcome,
     FromValue,
+    ListUpload,
     NostrPush,
     Outcome,
     PublicCategory,
@@ -89,6 +91,16 @@
   let follows = $derived(usesFollows(s?.desired ?? s?.applied));
   const LIST_KINDS = [3, 10000, 10002];
   const listDate = (ms: number) => new Date(ms).toLocaleString();
+  /** A failed upload in words (the SDK's reason code as an outcome). */
+  const lastFailure = (last: ListUpload) => {
+    const t = outcomeText({
+      ok: false,
+      reason: last.outcome as FailOutcome["reason"],
+      action: "none",
+      ...(last.detail ? { detail: last.detail } : {}),
+    });
+    return $_(t.key, t.params);
+  };
 
   /** The field shows another gateway than the loaded one. */
   let edited = $derived(!!gateway && gatewayInput.trim() !== gateway.origin);
@@ -203,7 +215,9 @@
     const value = select.value as FromValue;
     // The menu follows the state (changed once the manager stored the choice).
     select.value = fromOf(category, s?.desired, s?.applied);
-    run((p) => p.setFrom(fromWith(s?.desired?.from, category, value)));
+    run((p) =>
+      p.setFrom(fromWith(s?.desired?.from, category, value, offered)),
+    );
   };
 
   const onAutoSyncChange = (e: Event) => {
@@ -222,7 +236,12 @@
       } else if (!out.ok) {
         error = outcomeText(out);
       } else if (out.value === null) {
-        info = $_("push.lists.upToDate");
+        // Nothing was sent: "up to date" only when the gateway lacks no needed list.
+        info = $_(
+          s?.lists?.missing.length
+            ? "push.lists.nothingNew"
+            : "push.lists.upToDate",
+        );
       }
     } finally {
       syncing = false;
@@ -489,6 +508,7 @@
             {@const lists = s.lists}
             <div class="flex flex-col gap-1">
               <p class="font-bold">{$_("push.lists.label")}</p>
+              <p class="text-neutral-500 text-xs">{$_("push.lists.publicMutesOnly")}</p>
               <ul class="text-sm">
                 {#each LIST_KINDS as kind (kind)}
                   {@const held = lists.held.find((l) => l.kind === kind)}
@@ -523,7 +543,7 @@
                         : lists.last.outcome === "partial"
                           ? $_("push.lists.partial")
                           : $_("push.lists.failed", {
-                              reason: lists.last.outcome,
+                              reason: lastFailure(lists.last),
                             }),
                   })}
                   {#if lists.last.sent.length > 0}
@@ -537,7 +557,7 @@
               </p>
               <button
                 class="h-8 px-2 w-fit rounded-md border border-magnum-300 disabled:opacity-25"
-                disabled={busy || syncing}
+                disabled={busy || syncing || !gateway}
                 onclick={syncNow}
                 >{$_(syncing ? "push.lists.syncing" : "push.lists.syncNow")}</button
               >

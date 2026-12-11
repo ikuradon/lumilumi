@@ -59,6 +59,13 @@ describe("sender filter choices", () => {
     expect(
       fromWith({ mention: "follows", reply: "none" }, "mention", "all"),
     ).toEqual({ reply: "none" });
+    // A stored value the gateway does not offer is dropped (it would refuse the whole map).
+    expect(
+      fromWith({ mention: "none", reply: "none" }, "repost", "follows", [
+        "all",
+        "follows",
+      ]),
+    ).toEqual({ repost: "follows" });
     const cur = { mention: "follows" as const };
     fromWith(cur, "mention", "all");
     expect(cur).toEqual({ mention: "follows" });

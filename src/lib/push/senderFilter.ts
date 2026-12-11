@@ -32,13 +32,26 @@ export const fromOf = (
 ): FromValue =>
   (desired ? desired.from?.[category] : applied?.from?.[category]) ?? "all";
 
-/** The map `setFrom` gets: the current choices with `category` set to `value`. */
+/**
+ * The map `setFrom` gets: the current choices with `category` set to `value`. A stored value
+ * the gateway does not offer (`offered`, when given) is left out: the gateway would refuse the
+ * whole map, and left out it means "all".
+ */
 export const fromWith = (
   current: FromMap | undefined,
   category: PublicCategory,
   value: FromValue,
+  offered?: readonly FromValue[],
 ): FromMap => {
-  const next: FromMap = { ...current };
+  const next: FromMap = {};
+  for (const [c, v] of Object.entries(current ?? {}) as [
+    PublicCategory,
+    FromValue,
+  ][]) {
+    if (!offered || offered.includes(v)) {
+      next[c] = v;
+    }
+  }
   if (value === "all") {
     delete next[category];
   } else {
