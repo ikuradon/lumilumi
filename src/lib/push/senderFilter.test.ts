@@ -18,23 +18,19 @@ import {
 
 describe("sender filter choices", () => {
   it("offers only what the gateway lists, in lumilumi's order", () => {
-    expect(offeredFrom({ fromValues: ["none", "all", "follows"] })).toEqual([
-      "all",
-      "follows",
-      "none",
-    ]);
-    expect(offeredFrom({ fromValues: ["all", "follows", "mutuals"] })).toEqual([
+    expect(offeredFrom({ fromValues: ["follows", "all"] })).toEqual([
       "all",
       "follows",
     ]);
+    expect(offeredFrom({ fromValues: ["all"] })).toEqual(["all"]);
     expect(offeredFrom({ fromValues: [] })).toEqual([]);
     expect(offeredFrom(null)).toEqual([]);
   });
 
   it("shows a choice only when there is more than 'all'", () => {
-    expect(fromChoice(["all", "follows", "none"])).toBe(true);
+    expect(fromChoice(["all", "follows"])).toBe(true);
     expect(fromChoice(["all"])).toBe(false);
-    expect(fromChoice(["follows", "none"])).toBe(false);
+    expect(fromChoice(["follows"])).toBe(false);
     expect(fromChoice([])).toBe(false);
   });
 
@@ -43,8 +39,10 @@ describe("sender filter choices", () => {
       "follows",
     );
     expect(fromOf("reply", { from: { mention: "follows" } }, null)).toBe("all");
-    expect(fromOf("reply", {}, { from: { reply: "none" } })).toBe("all");
-    expect(fromOf("reply", null, { from: { reply: "none" } })).toBe("none");
+    expect(fromOf("reply", {}, { from: { reply: "follows" } })).toBe("all");
+    expect(fromOf("reply", null, { from: { reply: "follows" } })).toBe(
+      "follows",
+    );
     expect(fromOf("reply", null, null)).toBe("all");
   });
 
@@ -52,27 +50,26 @@ describe("sender filter choices", () => {
     expect(fromWith(undefined, "mention", "follows")).toEqual({
       mention: "follows",
     });
-    expect(fromWith({ mention: "follows" }, "reply", "none")).toEqual({
+    expect(fromWith({ mention: "follows" }, "reply", "follows")).toEqual({
       mention: "follows",
-      reply: "none",
+      reply: "follows",
     });
     expect(
-      fromWith({ mention: "follows", reply: "none" }, "mention", "all"),
-    ).toEqual({ reply: "none" });
+      fromWith({ mention: "follows", reply: "follows" }, "mention", "all"),
+    ).toEqual({ reply: "follows" });
     // A stored value the gateway does not offer is dropped (it would refuse the whole map).
     expect(
-      fromWith({ mention: "none", reply: "none" }, "repost", "follows", [
+      fromWith({ mention: "follows", reply: "follows" }, "repost", "all", [
         "all",
-        "follows",
       ]),
-    ).toEqual({ repost: "follows" });
+    ).toEqual({});
     const cur = { mention: "follows" as const };
     fromWith(cur, "mention", "all");
     expect(cur).toEqual({ mention: "follows" });
   });
 
   it("knows when the follow list is used", () => {
-    expect(usesFollows({ from: { reply: "none" } })).toBe(false);
+    expect(usesFollows({ from: {} })).toBe(false);
     expect(usesFollows({ from: { reply: "follows" } })).toBe(true);
     expect(usesFollows({})).toBe(false);
     expect(usesFollows(null)).toBe(false);
@@ -80,7 +77,7 @@ describe("sender filter choices", () => {
 });
 
 describe("on the fake gateway", () => {
-  const tab = (fromValues = ["all", "follows", "none"]) => {
+  const tab = (fromValues = ["all", "follows"]) => {
     const gateway = createFakeGateway();
     gateway.meta.preferences.from = fromValues as never;
     return createTestPush({
@@ -103,7 +100,7 @@ describe("on the fake gateway", () => {
 
   it("a choice made while off is sent by enable", async () => {
     const t = await loaded();
-    expect(offeredFrom(t.push.state.gateway)).toEqual(["all", "follows", "none"]);
+    expect(offeredFrom(t.push.state.gateway)).toEqual(["all", "follows"]);
     const off = await t.push.setFrom(fromWith(undefined, "mention", "follows"));
     expect(off).toEqual({ ok: true, value: null });
     expect((await t.push.enable({ categories: ["mention", "reply"] })).ok).toBe(true);
@@ -122,23 +119,23 @@ describe("on the fake gateway", () => {
     const t = await loaded();
     expect((await t.push.enable({ categories: ["mention", "reply"] })).ok).toBe(true);
     const id = t.push.state.applied!.id;
-    let next = fromWith(t.push.state.desired?.from, "reply", "none");
+    let next = fromWith(t.push.state.desired?.from, "reply", "follows");
     expect((await t.push.setFrom(next)).ok).toBe(true);
     expect(t.gateway.subs.get(id)!.settings.preferences.from).toMatchObject({
-      reply: "none",
+      reply: "follows",
     });
-    expect(t.push.state.applied?.from).toEqual({ reply: "none" });
+    expect(t.push.state.applied?.from).toEqual({ reply: "follows" });
     next = fromWith(t.push.state.desired?.from, "reply", "all");
     expect((await t.push.setFrom(next)).ok).toBe(true);
     expect(t.push.state.applied?.from ?? {}).toEqual({});
     t.push.dispose();
   });
 
-  it("a gateway without 'none': not offered, and refused with words", async () => {
-    const t = await loaded(["all", "follows"]);
-    expect(offeredFrom(t.push.state.gateway)).toEqual(["all", "follows"]);
+  it("a gateway without 'follows': not offered, and refused with words", async () => {
+    const t = await loaded(["all"]);
+    expect(offeredFrom(t.push.state.gateway)).toEqual(["all"]);
     expect((await t.push.enable({ categories: ["mention"] })).ok).toBe(true);
-    const out = await t.push.setFrom({ mention: "none" });
+    const out = await t.push.setFrom({ mention: "follows" });
     expect(out.ok).toBe(false);
     if (!out.ok) {
       expect(out.detail).toBe("notOffered");

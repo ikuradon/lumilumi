@@ -12,7 +12,7 @@ import type {
 } from "@nostr-push/sdk/manager/core";
 
 /** The values lumilumi has words for, in the order shown. */
-const KNOWN: readonly FromValue[] = ["all", "follows", "none"];
+const KNOWN: readonly FromValue[] = ["all", "follows"];
 
 /** The values to offer: known to lumilumi and offered by the gateway. */
 export const offeredFrom = (
